@@ -816,9 +816,16 @@ class TransitModel:
         self._k_max = float(np.max(np.abs(k)))
         self._t_ref = float(t0_b)           # _prep folds t0 - t0_b by periods
         self._t_np = self._t_super - self._t_ref
-        self._t_mx = mx.array(d, dtype=self.dtype)
-        self._k_mx = mx.array(k, dtype=self.dtype)
-        self._xdat = mx.stack([self._t_mx, self._k_mx])
+        # one (2, m) buffer: the model kernel takes it whole, every other
+        # route its rows d and k as views of it -- range slices of the flat
+        # buffer (an integer index, xdat[0], copies)
+        m = d.size
+        pair = np.empty((2, m), np.float32 if self.dtype == mx.float32 else np.float64)
+        pair[0], pair[1] = d, k
+        self._xdat = mx.array(pair, dtype=self.dtype)
+        flat = self._xdat.reshape(-1)
+        self._t_mx, self._k_mx = flat[:m], flat[m:]
+        mx.eval(self._t_mx, self._k_mx)
         hi = float(np.float32(per_b))
         self._per_hi, self._per_lo = hi, float(np.float32(per_b - hi))
         # the model kernel holds per_b as a constant: graphs traced on an

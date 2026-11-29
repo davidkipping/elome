@@ -3,6 +3,15 @@
 All notable changes to Elómë. Versioning: semantic-ish (MAJOR.MINOR.PATCH);
 every release is tagged `vX.Y.Z` in git.
 
+## [0.25.2] — 2026-11-29
+
+### Performance
+- A float32 model keeps each time's residual and orbit number in one
+  buffer, which the fused quadratic kernel reads whole and the other
+  routes read in halves: on the quadratic route it holds half the GPU
+  memory it did (76 MB rather than 153 MB for $10^7$ times). Outputs are
+  unchanged, bit for bit.
+
 ## [0.25.1] — 2026-11-29
 
 ### Performance
