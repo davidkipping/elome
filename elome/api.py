@@ -859,11 +859,32 @@ class TransitModel:
 
     def _dev_times(self, per_in, is_arr):
         """The times a single-set route evaluates: self._t_mx, less
-        k (per - per_b) on a folded model."""
+        k (per - per_b) on a folded model. The oblate and ringed routes
+        take these, the spherical ones _shifted."""
         if self._fold is None:
             return self._t_mx
         off = self._fold_offset(per_in, is_arr)
         return self._t_mx if off is None else self._t_mx - self._k_mx * off
+
+    def _shifted(self, fn, off):
+        """A compiled spherical model ``fn(tt, *rest)``, or, where ``off``
+        = per - per_b is not None, fn on the times tt - k off with that
+        shift inside a compiled trace around it: MLX traces a compiled
+        function called under another's trace into the outer one, so the
+        shift fuses with fn's own first step (tt - t0) instead of running
+        as two passes over the times of its own (0.1 ms at 2e6 points).
+        Only for fn already compiled whole -- the oblate and ring models
+        are not always (_oblate_fn, _ring_fn), and take _dev_times."""
+        if off is None:
+            return fn
+        key = ("shift", fn)
+        w = self._compiled.get(key)
+        if w is None:
+            def shift(tt, k, off, *rest):
+                return fn(tt - k * off, *rest)
+            w = self._compiled[key] = mx.compile(shift)
+        k = self._k_mx
+        return lambda tt, *rest: w(tt, k, off, *rest)
 
     def _moon_setup(self, params):
         """The moon route's host data: references (t0, per, moon_per) taken
@@ -1450,7 +1471,10 @@ class TransitModel:
 
         route = self._ecc_route(params, cast, rad, is_arr)
         view = self._event_view(params)
-        t = self._dev_times(params.per, is_arr) if view is None else view[0]
+        t = self._t_mx if view is None else view[0]
+        # folded (_set_fold): per - per_b, or None where it is 0 (or the
+        # model is unfolded); a float64 model, the one with a view, never folds
+        off = None if self._fold is None else self._fold_offset(params.per, is_arr)
         graph_first = route[0] == "circ" and not grad and self._circ_graph_faster()
         if route[0] != "ew" and self._tau_kernels() and not graph_first:
             head = (t, t0_off, per, a)
@@ -1458,30 +1482,32 @@ class TransitModel:
             if route[0] == "circ":
                 b = (a * ci if is_arr(params.a) or is_arr(params.inc)
                      else cast(float(params.a) * ci_py))
-                f = self._sph_tau_fn("circ")(*head, b, rp, *last)
+                f = self._shifted(self._sph_tau_fn("circ"), off)(*head, b, rp, *last)
             else:
                 _, k, h, ev, sq = route
                 b = contact_geometry(a, cast(ev), h * sq, ci)[1]  # e sin w = h sqrt(e)
-                f = self._sph_tau_fn("kh")(*head, b, rp, *last, k, h)
+                f = self._shifted(self._sph_tau_fn("kh"), off)(*head, b, rp, *last,
+                                                               k, h)
             return self._apply_masks(f, gmask)
         if self._fold is not None and route[0] != "ew" and self._model_kernel():
             # the model kernel folds natively: (d, k) and per - per_b
-            off = self._fold_offset(params.per, is_arr)
             t, per = self._xdat, (mx.zeros((), dtype=dt) if off is None else off)
+            off = None
         if route[0] == "ew":
             _, e, wr, emask = route
-            f = self._get_compiled(False, ew=True)(
+            f = self._shifted(self._get_compiled(False, ew=True), off)(
                 t, t0_off, per, a, e, wr, ci, rp, *ld, fp)
         elif route[0] == "circ":                      # w is irrelevant
             emask = None
             b = (a * ci if is_arr(params.a) or is_arr(params.inc)
                  else cast(float(params.a) * ci_py))
-            f = self._get_compiled(True)(t, t0_off, per, a, b, rp, *ld, fp)
+            f = self._shifted(self._get_compiled(True), off)(
+                t, t0_off, per, a, b, rp, *ld, fp)
         else:
             _, k, h, _, _ = route
             emask = None
-            f = self._get_compiled(False)(t, t0_off, per, a, k, h, ci, rp,
-                                          *ld, fp)
+            f = self._shifted(self._get_compiled(False), off)(
+                t, t0_off, per, a, k, h, ci, rp, *ld, fp)
         if view is not None:
             f = f[view[1]]
         return self._apply_masks(f, emask, gmask)
@@ -2364,10 +2390,12 @@ class TransitModel:
             off = off if np.any(off != 0.0) else None
         with ctx, large_occultors(self._large):
             tt = (self._t_mx if view is None else view[0])[None, :]
-            pof = None
+            # folded: the oblate and ringed models take the shifted times
+            # tt_s, the spherical ones the shift inside their trace (_shifted)
+            pof, tt_s = None, tt
             if off is not None:
                 pof = col(off)
-                tt = tt - self._k_mx[None, :] * pof
+                tt_s = tt - self._k_mx[None, :] * pof
             # t0 - t_ref folded by whole periods, as in _prep
             d0 = cols["t0"] - self._t_ref
             if self._t_ref != 0.0:
@@ -2411,7 +2439,7 @@ class TransitModel:
                 b_np = contact_geometry(
                     cols["a"], ecc, ecc * np.sin(w), np.cos(inc),
                     sqrt=np.sqrt, maximum=np.maximum)[1]
-                args = (tt, t0, per, a, col(b_np), rp,
+                args = (tt_s, t0, per, a, col(b_np), rp,
                         col(cols["f"]), col(np.radians(cols["theta"])),
                         col(cols["ring_in"]), col(cols["ring_out"]),
                         col(cols["ring_f"]), col(cols["ring_tau"]), uvec)
@@ -2436,7 +2464,7 @@ class TransitModel:
                 secondary = self.transittype == "secondary"
                 model = (self._oblate_eclipse_fn if secondary
                          else self._oblate_fn)
-                args = (tt, t0, per, a, col(b_np), rp,
+                args = (tt_s, t0, per, a, col(b_np), rp,
                         col(cols["tidal_q" if self._tidal else "f"]),
                         col(np.radians(cols["theta"])),
                         fp if secondary else uvec)
@@ -2455,16 +2483,16 @@ class TransitModel:
                         else (uvec,) if self._n_vec else (u1, u2))
                 args = (tt, t0, per, a, col(b_np), rp, *last)
                 if bool(np.any(ecc > 0.0)):
-                    out = self._sph_tau_fn("kh")(*args, k, h)
+                    out = self._shifted(self._sph_tau_fn("kh"), pof)(*args, k, h)
                 else:
-                    out = self._sph_tau_fn("circ")(*args)
+                    out = self._shifted(self._sph_tau_fn("circ"), pof)(*args)
             elif self.integration == "contact":
                 b_np = contact_geometry(
                     cols["a"], ecc, ecc * np.sin(w), np.cos(inc),
                     sqrt=np.sqrt, maximum=np.maximum)[1]
                 ld = (uvec,) if self._n_vec else (u1, u2)
-                out = self._batch_graph_fn(True)(tt, t0, per, rp, a, k, h,
-                                                 ci, fp, col(b_np), *ld)
+                out = self._shifted(self._batch_graph_fn(True), pof)(
+                    tt, t0, per, rp, a, k, h, ci, fp, col(b_np), *ld)
             elif (not self._n_vec and self.transittype == "primary"
                   and self._kernel_usable()):
                 # the fused model kernel, as light_curve uses it (see
@@ -2482,8 +2510,8 @@ class TransitModel:
                                               u1, u2)
             else:
                 ld = (uvec,) if self._n_vec else (u1, u2)
-                out = self._batch_graph_fn(False)(tt, t0, per, rp, a, k, h,
-                                                  ci, fp, *ld)
+                out = self._shifted(self._batch_graph_fn(False), pof)(
+                    tt, t0, per, rp, a, k, h, ci, fp, *ld)
             if view is not None:
                 out = out[:, view[1]]
             res = np.array(out, dtype=np.float64)

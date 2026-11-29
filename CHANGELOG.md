@@ -3,6 +3,17 @@
 All notable changes to Elómë. Versioning: semantic-ish (MAJOR.MINOR.PATCH);
 every release is tagged `vX.Y.Z` in git.
 
+## [0.25.1] — 2026-11-29
+
+### Performance
+- A float32 call whose `per` differs from the model's own moves each
+  time inside the compiled model rather than in passes of its own, on
+  the routes outside the fused quadratic kernel (the hybrid laws, the
+  contact rule, secondary eclipses, `light_curves`' graphs): a hybrid2
+  light curve of $2\times10^6$ points, 0.83 ms to 0.81 ms, and 64 hybrid2
+  light curves of $10^5$ points, 5.9 ms to 5.8 ms. Outputs are
+  unchanged, bit for bit.
+
 ## [0.25.0] — 2026-11-23
 
 ### Fixed
