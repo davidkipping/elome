@@ -1813,11 +1813,6 @@ class TransitModel:
                 tau, per, a, b, rp, f, th, k=k, h=h, ew=orbit == "ew",
                 compile_blocks=blocks, use_metal=use_metal,
                 exp_time=exp_time, mode=mode, n_gl=n_gl))
-        # as _oblate_fn's: a planet beyond the two-crossing domain in fp32
-        # runs the graph on the GPU, which mx.compile cannot take whole
-        if self.dtype == mx.float32 and self._large:
-            self._compiled[key] = raw
-            return raw
         whole = mx.compile(raw)
         nodes = 5 * n_gl if contact else 1
         large = bool(self._large)

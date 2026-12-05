@@ -2451,6 +2451,104 @@ inline float ob_ecl_vis_d(float X, float Y, float r, float fl, float cth,
 }
 """
 
+# The visible fraction of an outline beyond the two-crossing domain: the
+# area of the ellipse inside the disc as ob_lg_eval's uniform column -- each
+# sub-arc on the star (its Fourier sum, or Gauss-Legendre along the arc for
+# an outline larger than the star) with its corner term, and half of each
+# limb arc inside the ellipse -- needing only the limb crossings. Built
+# only into a large planet's eclipse kernels (_ecl_ob_header(large=True)).
+_ECL_LG_FN = r"""
+struct ob_ecl_lg_fz { bool on; int n; float lp[4]; };
+
+inline void ob_ecl_lg_solve(float x0, float y0, float A, float B,
+                            thread ob_ecl_lg_fz &fz) {
+    fz.n = 0;
+    fz.on = metal::precise::sqrt(x0 * x0 + y0 * y0) - A < 1.0f;
+    if (fz.on) fz.n = ob_lg_limb(x0, y0, A, B, fz.lp);
+}
+
+template <typename T>
+inline T ob_ecl_lg_area(T x0, T y0, T A, T B, thread const ob_ecl_lg_fz &fz,
+                        float x0f, float y0f, float Af, float Bf) {
+    if (!fz.on) return T(0.0f);
+    T K0 = A * B;
+    T acc = T(0.0f);
+    int n = fz.n;
+    int na = (n == 0) ? 1 : n;
+    for (int i = 0; i < na; ++i) {
+        float lo = (n == 0) ? 0.0f : fz.lp[i];
+        float hi = (n == 0) ? MP_TWO_PI : ((i + 1 < n) ? fz.lp[i + 1] : fz.lp[0] + MP_TWO_PI);
+        if (!(hi > lo)) continue;
+        float mstar = 0.0f;
+        for (int t = 0; t < 3; ++t) {
+            float ang = lo + OB_LG_SAMPLE[t] * (hi - lo);
+            float xs = x0f + Af * metal::precise::cos(ang);
+            float ys = y0f + Bf * metal::precise::sin(ang);
+            float m = 1.0f - (xs * xs + ys * ys);
+            if (t == 0 || fabs(m) > fabs(mstar)) mstar = m;
+        }
+        if (!(mstar > 0.0f)) continue;
+        float mid = 0.5f * (lo + hi), hlf = 0.5f * (hi - lo);
+        T E;
+        if (Af > 1.0f) {
+            const float gx[16] = {-9.894009350e-01f, -9.445750231e-01f, -8.656312024e-01f, -7.554044084e-01f, -6.178762444e-01f, -4.580167777e-01f, -2.816035508e-01f, -9.501250984e-02f, 9.501250984e-02f, 2.816035508e-01f, 4.580167777e-01f, 6.178762444e-01f, 7.554044084e-01f, 8.656312024e-01f, 9.445750231e-01f, 9.894009350e-01f};
+            const float gw[16] = {2.715245941e-02f, 6.225352394e-02f, 9.515851168e-02f, 1.246289713e-01f, 1.495959888e-01f, 1.691565194e-01f, 1.826034150e-01f, 1.894506105e-01f, 1.894506105e-01f, 1.826034150e-01f, 1.691565194e-01f, 1.495959888e-01f, 1.246289713e-01f, 9.515851168e-02f, 6.225352394e-02f, 2.715245941e-02f};
+            E = T(0.0f);
+            for (int j = 0; j < 16; ++j) {
+                float ph = lo + hlf * (1.0f + gx[j]);
+                float sq = metal::precise::sin(ph), cq = metal::precise::cos(ph);
+                E = E + (hlf * gw[j]) * ((x0 + A * cq) * (B * cq) + (y0 + B * sq) * (A * sq));
+            }
+        } else {
+            // c_1 = K1 = (B x0 / 2, -A y0 / 2): 4 sin(half) Re(c_1 e^{i mid})
+            float cm_ = metal::precise::cos(mid), sm_ = metal::precise::sin(mid);
+            E = K0 * (hi - lo) + (2.0f * metal::precise::sin(hlf)) * (B * x0 * cm_ + A * y0 * sm_);
+        }
+        float cl = metal::precise::cos(lo), sl = metal::precise::sin(lo);
+        float ch = metal::precise::cos(hi), sh = metal::precise::sin(hi);
+        T vlo = (x0f + Af * cl) * (y0 + B * sl) - (y0f + Bf * sl) * (x0 + A * cl);
+        T vhi = (x0f + Af * ch) * (y0 + B * sh) - (y0f + Bf * sh) * (x0 + A * ch);
+        T v = vlo - vhi;
+        acc = acc + E + (v - t_nograd(v));
+    }
+    float th[4];
+    for (int i = 0; i < n; ++i)
+        th[i] = ob_mod2pi(metal::precise::atan2(
+            y0f + Bf * metal::precise::sin(fz.lp[i]),
+            x0f + Af * metal::precise::cos(fz.lp[i])));
+    ob_lg_sort(th, n);
+    for (int i = 0; i < na; ++i) {
+        float lo = (n == 0) ? 0.0f : th[i];
+        float hi = (n == 0) ? MP_TWO_PI : ((i + 1 < n) ? th[i + 1] : th[0] + MP_TWO_PI);
+        if (!(hi > lo)) continue;
+        float mk = 0.0f;
+        for (int t = 0; t < 3; ++t) {
+            float ang = lo + OB_LG_SAMPLE[t] * (hi - lo);
+            float u = (metal::precise::cos(ang) - x0f) / Af;
+            float w = (metal::precise::sin(ang) - y0f) / Bf;
+            float m = 1.0f - (u * u + w * w);
+            if (t == 0 || fabs(m) > fabs(mk)) mk = m;
+        }
+        if (mk > 0.0f) acc = acc + (hi - lo);
+    }
+    return 0.5f * acc;
+}
+"""
+
+# ob_ecl_vis and ob_ecl_vis_d on that solve and area (their signatures
+# are ob_ecl_solve's and ob_ecl_area's), and every caller of them
+_ECL_VIS_START = "// the visible fraction - 1 at sky (X, Y)"
+_ECL_LG_RENAMES = (("inline float ob_ecl_vis(", "inline float ob_ecl_vis_lg("),
+                   ("inline float ob_ecl_vis_d(", "inline float ob_ecl_vis_d_lg("),
+                   ("ob_ecl_fz ", "ob_ecl_lg_fz "),
+                   ("ob_ecl_solve(", "ob_ecl_lg_solve("),
+                   ("ob_ecl_area<", "ob_ecl_lg_area<"))
+_ECL_LG_CALLS = (("ob_ecl_vis(", "ob_ecl_vis_lg("),
+                 ("ob_ecl_vis_d(", "ob_ecl_vis_d_lg("))
+# the law-free head of _OB_LG_FN: the sort and every limb crossing
+_LG_LIMB_END = "// the detached part of one point"
+
+
 _ECL_OB_HEAD = """
     uint x = thread_position_in_grid.x;
     uint y = thread_position_in_grid.y;
@@ -2531,7 +2629,9 @@ ECL_NODE        ORB_XYD(tt)
 """
 
 
-def _ecl_ob_header(orbit):
+def _ecl_ob_header(orbit, large=False):
+    """``large``: the general form beyond the two-crossing domain too
+    (_ECL_LG_FN); without it the header is exactly what it was."""
     from .metal_eclipse import _ecl_header
     hdr = M._HEADER + M._phot_header() + _ecl_header()
     if orbit in ("ecc", "eccew"):
@@ -2547,13 +2647,32 @@ def _ecl_ob_header(orbit):
         src = src.replace(k, v)
     assert "HYB_" not in src and "OB_" not in src.replace("ob_", ""), \
         "unexpanded constant in the oblate eclipse header"
+    if large:
+        lg = _OB_LG_FN[:_OB_LG_FN.index(_LG_LIMB_END)] + _ECL_LG_FN
+        vis = _ECL_OB_FN[_ECL_OB_FN.index(_ECL_VIS_START):]
+        for old, new in _ECL_LG_RENAMES:
+            assert old in vis, old
+            vis = vis.replace(old, new)
+        lg += vis
+        for k, v in _OB_CONST.items():
+            lg = lg.replace(k, v)
+        assert "HYB_" not in lg
+        src += lg
     return hdr + M._subst(src)
 
 
-def _ecl_ob_src(body: str, orbit: str) -> str:
+def _ecl_ob_src(body: str, orbit: str, large: bool = False) -> str:
     import re
     from .metal_eclipse import _ECL_NODE
     plug = _OB_ORBITS[orbit]
+    if large:
+        for old, new in _ECL_LG_CALLS:
+            body = body.replace(old, new)
+        if M._TAU_EDGES in body:              # the contact rule: the kinks
+            from .oblate_tau import _N_EVENTS
+            assert body.count(M._TAU_EDGES) == 1
+            body = body.replace(M._TAU_EDGES, _LG_EDGES.replace(
+                "NKINK_U", f"{_N_EVENTS}u").replace("NKINK", str(_N_EVENTS)))
     nth = plug["nth"]
     s = body.replace("ORB_LOAD\n", plug["load"]).replace("ECL_NODE", _ECL_NODE)
     s = re.sub(r"ORB_XYD\((\w+)\)", lambda m: plug["xyd"].replace("TT", m.group(1)), s)
@@ -2569,29 +2688,31 @@ def _ecl_ob_src(body: str, orbit: str) -> str:
     return M._tau_src(s)
 
 
-def _get_ecl_kernels(orbit: str):
-    key = ("obl-ecl", orbit)
+def _get_ecl_kernels(orbit: str, large: bool = False):
+    key = ("obl-ecl", orbit) + (("large",) if large else ())
     if key not in M._kernels:
-        hdr = _ecl_ob_header(orbit)
+        hdr = _ecl_ob_header(orbit, large)
+        lg = "_lg" if large else ""
         ins = (["taui", "perin", "ain"] + _OB_ORBITS[orbit]["inputs"]
                + ["rin", "fin", "thin", "expt", "mode", "nsub", "npts"])
         M._kernels[key] = (
             mx.fast.metal_kernel(
-                name=f"mp_oecl_fwd_{orbit}", input_names=ins,
+                name=f"mp_oecl_fwd_{orbit}{lg}", input_names=ins,
                 output_names=["out"], header=hdr,
-                source=_ecl_ob_src(_ECL_OB_FWD, orbit)),
+                source=_ecl_ob_src(_ECL_OB_FWD, orbit, large)),
             mx.fast.metal_kernel(
-                name=f"mp_oecl_vjp_{orbit}", input_names=ins[:-1] + ["ct", "npts"],
+                name=f"mp_oecl_vjp_{orbit}{lg}", input_names=ins[:-1] + ["ct", "npts"],
                 output_names=["gtau", "gpar"], header=hdr,
-                source=_ecl_ob_src(_ECL_OB_VJP, orbit)))
+                source=_ecl_ob_src(_ECL_OB_VJP, orbit, large)))
     return M._kernels[key]
 
 
-def _make_ecl_core(exp_time, mode, n_sub, orbit):
+def _make_ecl_core(exp_time, mode, n_sub, orbit, large=False):
     """custom_function over the oblate eclipse kernels. Primals: (tau2d,
     period, a, shape, r, f, theta), as _make_core's without weights and
     contacts."""
-    key = ("obl-ecl", orbit, float(exp_time), int(mode), int(n_sub))
+    key = ("obl-ecl", orbit, float(exp_time), int(mode), int(n_sub)) + (
+        ("large",) if large else ())
     if key in M._tau_cores:
         return M._tau_cores[key]
     nth = _OB_ORBITS[orbit]["nth"]
@@ -2600,7 +2721,7 @@ def _make_ecl_core(exp_time, mode, n_sub, orbit):
     @mx.custom_function
     def core(tau2d, period, a, shape, r, f, theta):
         n, m = tau2d.shape
-        k = _get_ecl_kernels(orbit)[0]
+        k = _get_ecl_kernels(orbit, large)[0]
         return k(inputs=[tau2d, period, a, shape, r, f, theta, exp_time, mode,
                          n_sub, int(m)],
                  output_shapes=[(n, m)], output_dtypes=[mx.float32],
@@ -2612,7 +2733,7 @@ def _make_ecl_core(exp_time, mode, n_sub, orbit):
         tau2d = primals[0]
         n, m = tau2d.shape
         cols = (m + 31) // 32
-        k = _get_ecl_kernels(orbit)[1]
+        k = _get_ecl_kernels(orbit, large)[1]
         gtau, gpar = k(
             inputs=[*primals, exp_time, mode, n_sub, ct, int(m)],
             output_shapes=[(n, m), (n, nslot, cols)],
@@ -2633,12 +2754,13 @@ def _make_ecl_core(exp_time, mode, n_sub, orbit):
 
 def eclipse_vis_oblate_kernel(tau2d, per_c, a_c, b_c, r_c, f_c, th_c, k=None,
                               h=None, ew=False, exp_time=0.0,
-                              mode=M._INT_NONE, n_sub=1):
+                              mode=M._INT_NONE, n_sub=1, large=False):
     """The fp32 kernel route of ``oblate_tau._eclipse_graph`` with an
     exposure rule (none, or ``n_sub`` uniform nodes over ``exp_time`` for
     mode metal._INT_SUPER): canonical (n,) parameters in, (n, m) out,
     outside the domain not masked (the caller's). ``ew``: (k, h) hold
-    (e, w) (oblate_tau._orbit_consts)."""
+    (e, w) (oblate_tau._orbit_consts). ``large``: the general form beyond
+    the two-crossing domain."""
     if not (mode == M._INT_SUPER and exp_time != 0.0 and n_sub > 1):
         mode, exp_time, n_sub = M._INT_NONE, 0.0, 1
     if k is None:
@@ -2649,7 +2771,7 @@ def eclipse_vis_oblate_kernel(tau2d, per_c, a_c, b_c, r_c, f_c, th_c, k=None,
         ci, consts = _orbit_consts(a_c, b_c, k, h, ew)
         shape = pack_orbit_constants(None, None, ci, consts=consts)
         orbit = "eccew" if ew else "ecc"
-    core = _make_ecl_core(exp_time, mode, n_sub, orbit)
+    core = _make_ecl_core(exp_time, mode, n_sub, orbit, large)
     return core(tau2d, per_c, a_c, shape, r_c, f_c, th_c)
 
 
@@ -2797,37 +2919,39 @@ _ECL_OB_C_VJP = _ECL_OB_C_HEAD + """
 """
 
 
-def _ecl_ob_c_src(body: str, orbit: str) -> str:
+def _ecl_ob_c_src(body: str, orbit: str, large: bool = False) -> str:
     # one more slot than _ecl_ob_src's, for dev
     nth = _OB_ORBITS[orbit]["nth"]
-    return _ecl_ob_src(body.replace("NSLOT_C", f"{nth + 5}u"), orbit)
+    return _ecl_ob_src(body.replace("NSLOT_C", f"{nth + 5}u"), orbit, large)
 
 
-def _get_ecl_contact_kernels(orbit: str):
-    key = ("obl-ecl-contact", orbit)
+def _get_ecl_contact_kernels(orbit: str, large: bool = False):
+    key = ("obl-ecl-contact", orbit) + (("large",) if large else ())
     if key not in M._kernels:
-        hdr = _ecl_ob_header(orbit)
+        hdr = _ecl_ob_header(orbit, large)
+        lg = "_lg" if large else ""
         ins = (["taui", "perin", "ain"] + _OB_ORBITS[orbit]["inputs"]
                + ["rin", "fin", "thin", "devin", "cs", "xg", "wg", "expt",
                   "ngl", "npts"])
         M._kernels[key] = (
             mx.fast.metal_kernel(
-                name=f"mp_oeclc_fwd_{orbit}", input_names=ins,
+                name=f"mp_oeclc_fwd_{orbit}{lg}", input_names=ins,
                 output_names=["out"], header=hdr,
-                source=_ecl_ob_c_src(_ECL_OB_C_FWD, orbit)),
+                source=_ecl_ob_c_src(_ECL_OB_C_FWD, orbit, large)),
             mx.fast.metal_kernel(
-                name=f"mp_oeclc_vjp_{orbit}", input_names=ins[:-1] + ["ct", "npts"],
+                name=f"mp_oeclc_vjp_{orbit}{lg}", input_names=ins[:-1] + ["ct", "npts"],
                 output_names=["gtau", "gpar"], header=hdr,
-                source=_ecl_ob_c_src(_ECL_OB_C_VJP, orbit)))
+                source=_ecl_ob_c_src(_ECL_OB_C_VJP, orbit, large)))
     return M._kernels[key]
 
 
-def _make_ecl_contact_core(exp_time, n_gl, orbit):
+def _make_ecl_contact_core(exp_time, n_gl, orbit, large=False):
     """custom_function over the contact-rule oblate eclipse kernels.
     Primals: (tau2d, period, a, shape, r, f, theta, dev, cs), ``shape`` the
     turned orbit's, ``dev`` occultation_offset - 1/2, ``cs`` the turned
     transit's detached contact times."""
-    key = ("obl-ecl-contact", orbit, float(exp_time), int(n_gl))
+    key = ("obl-ecl-contact", orbit, float(exp_time), int(n_gl)) + (
+        ("large",) if large else ())
     if key in M._tau_cores:
         return M._tau_cores[key]
     from .exposure import gauss_legendre
@@ -2842,7 +2966,7 @@ def _make_ecl_contact_core(exp_time, n_gl, orbit):
     def core(tau2d, period, a, shape, r, f, theta, dev, cs):
         n, m = tau2d.shape
         xg, wg = _static(tau2d.dtype)
-        k = _get_ecl_contact_kernels(orbit)[0]
+        k = _get_ecl_contact_kernels(orbit, large)[0]
         return k(inputs=[tau2d, period, a, shape, r, f, theta, dev, cs, xg, wg,
                          exp_time, int(n_gl), int(m)],
                  output_shapes=[(n, m)], output_dtypes=[mx.float32],
@@ -2855,7 +2979,7 @@ def _make_ecl_contact_core(exp_time, n_gl, orbit):
         n, m = tau2d.shape
         cols = (m + 31) // 32
         xg, wg = _static(tau2d.dtype)
-        k = _get_ecl_contact_kernels(orbit)[1]
+        k = _get_ecl_contact_kernels(orbit, large)[1]
         gtau, gpar = k(
             inputs=[*primals, xg, wg, exp_time, int(n_gl), ct, int(m)],
             output_shapes=[(n, m), (n, nslot, cols)],
@@ -2876,26 +3000,28 @@ def _make_ecl_contact_core(exp_time, n_gl, orbit):
 
 def eclipse_vis_oblate_contact_kernel(tau2d, per_c, a_c, b_c, r_c, f_c, th_c,
                                       k=None, h=None, ew=False, exp_time=0.0,
-                                      n_gl=5):
+                                      n_gl=5, large=False):
     """The fp32 kernel route of the contact rule for an oblate planet's
     eclipse: canonical (n,) parameters in, the visible fraction minus 1,
     (n, m), averaged over each exposure, out; outside the domain not masked
-    (the caller's). ``ew``: (k, h) hold (e, w) (oblate_tau._orbit_consts)."""
+    (the caller's). ``ew``: (k, h) hold (e, w) (oblate_tau._orbit_consts).
+    ``large``: the general form beyond the two-crossing domain, the
+    exposures split at the turned transit's kinks (large_kinks_kernel)."""
     n = tau2d.shape[0]
+    solve = large_kinks_kernel if large else contact_offsets_oblate_kernel
     if k is None:
         orbit, shape = "circ", b_c
         dev = mx.zeros_like(per_c)
-        cs = contact_offsets_oblate_kernel(a_c, b_c, r_c, f_c, th_c)
+        cs = solve(a_c, b_c, r_c, f_c, th_c)
     else:
         from .anchored import pack_orbit_constants
         from .oblate_tau import _eclipse_turned
         dev, ci, turned, b_occ, kc, hc = _eclipse_turned(a_c, b_c, k, h, ew)
         shape = pack_orbit_constants(None, None, ci, consts=turned)
-        cs = contact_offsets_oblate_kernel(a_c, b_occ, r_c, f_c, th_c, kc, hc,
-                                           ci, consts=turned)
+        cs = solve(a_c, b_occ, r_c, f_c, th_c, kc, hc, ci, consts=turned)
         orbit = "eccew" if ew else "ecc"
     cs = mx.stop_gradient(cs * (per_c / (2.0 * math.pi))[:, None])
-    core = _make_ecl_contact_core(exp_time, n_gl, orbit)
+    core = _make_ecl_contact_core(exp_time, n_gl, orbit, large)
     return core(tau2d, per_c, a_c, shape, r_c, f_c, th_c, dev, cs)
 
 

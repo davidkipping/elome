@@ -180,8 +180,7 @@ a spherical planet, and a moon orbits one.
   float32 MLX graph instead.
 - **Occultor size**: an oblate or tidally locked planet larger than its
   star, or long enough to cross the stellar limb four times, takes a
-  general form (see {doc}`spherical/large-occultors`). In float32 its
-  secondary eclipse runs as an MLX graph instead of a kernel.
+  general form (see {doc}`spherical/large-occultors`).
 - **A planet with a moon**: the uniform, linear and quadratic laws are
   exact for each disc and take a closure where the two overlap on the
   star (see {doc}`moons/accuracy-and-fitting`). The planet's transit

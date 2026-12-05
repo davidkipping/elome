@@ -249,10 +249,9 @@ def eclipse_dev_from_tau(tau, period, a, b, r, fp, f=None, theta=None, k=None,
     the transit graph's) or _INT_CONTACT (``n_gl`` Gauss-Legendre nodes per
     piece of the exposure split at the contacts: _eclipse_dev_contact, and
     oblate_tau.eclipse_dev_from_tau_oblate for an oblate planet). fp32 on
-    the GPU stream: the Metal kernels, the exposure rule in them -- except
-    for an oblate planet beyond the two-crossing domain
-    (oblate._large_outline; ``large_occultor`` for array values), which
-    takes the graph."""
+    the GPU stream: the Metal kernels, the exposure rule in them -- for an
+    oblate planet beyond the two-crossing domain (oblate._large_outline;
+    ``large_occultor`` for array values) their general form."""
     if tau.ndim not in (1, 2):
         raise ValueError(f"tau must be (m,) or (n, m); got {tau.shape}")
     oblate = f is not None
@@ -289,14 +288,16 @@ def eclipse_dev_from_tau(tau, period, a, b, r, fp, f=None, theta=None, k=None,
                                    exp_time, int(n_gl))
         return out[0] if squeeze and n == 1 else out
     if (tau2d.dtype == mx.float32 and M._gpu_stream_active()
-            and M.metal_available() and not large):
+            and M.metal_available()):
         if oblate:
             from .metal_oblate import eclipse_vis_oblate_kernel
             from .oblate import _in_domain
             vis = eclipse_vis_oblate_kernel(tau2d, per_c, a_c, b_c, r_c,
                                             *pc[5:7], *kh, exp_time=exp_time,
-                                            mode=mode, n_sub=n_sub)
-            vis = mx.where(_in_domain(r_c, pc[5])[:, None], vis, mx.nan)
+                                            mode=mode, n_sub=n_sub, large=large)
+            ok = (((pc[5] >= 0.0) & (pc[5] < 1.0)) if large
+                  else _in_domain(r_c, pc[5]))
+            vis = mx.where(ok[:, None], vis, mx.nan)
         else:
             from .metal_eclipse import eclipse_vis_kernel
             vis = eclipse_vis_kernel(tau2d, per_c, a_c, b_c, r_c, *kh,

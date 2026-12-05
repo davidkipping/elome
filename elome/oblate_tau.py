@@ -1293,7 +1293,7 @@ def eclipse_dev_from_tau_oblate(tau, period, a, b, r, f, theta, k=None,
     ``use_metal`` is False; anything else runs the graph, fp64 on the CPU
     stream in blocks of at most _OBLATE_BLOCK points, each compiled once
     with ``compile_blocks``. ``large_occultor``: as
-    flux_dev_from_tau_oblate's; such a planet runs the graph."""
+    flux_dev_from_tau_oblate's (the kernels take its general form too)."""
     if tau.ndim not in (1, 2):
         raise ValueError(f"tau must be (m,) or (n, m); got {tau.shape}")
     large = _large_outline(r, f, large_occultor)
@@ -1309,17 +1309,20 @@ def eclipse_dev_from_tau_oblate(tau, period, a, b, r, f, theta, k=None,
     if tau2d.shape[0] != n:
         tau2d = mx.broadcast_to(tau2d, (n, tau2d.shape[1]))
     contact = mode == M._INT_CONTACT and exp_time != 0.0
-    if (use_metal and not large and tau2d.dtype == mx.float32
-            and M._gpu_stream_active() and M.metal_available()):
+    if (use_metal and tau2d.dtype == mx.float32 and M._gpu_stream_active()
+            and M.metal_available()):
         from .oblate import _in_domain
         if contact:
             from .metal_oblate import eclipse_vis_oblate_contact_kernel
             out = eclipse_vis_oblate_contact_kernel(
-                tau2d, *rows, ew=ew, exp_time=exp_time, n_gl=int(n_gl))
+                tau2d, *rows, ew=ew, exp_time=exp_time, n_gl=int(n_gl),
+                large=large)
         else:
             from .metal_oblate import eclipse_vis_oblate_kernel
-            out = eclipse_vis_oblate_kernel(tau2d, *rows, ew=ew)
-        out = mx.where(_in_domain(rows[3], rows[4])[:, None], out, mx.nan)
+            out = eclipse_vis_oblate_kernel(tau2d, *rows, ew=ew, large=large)
+        ok = (((rows[4] >= 0.0) & (rows[4] < 1.0)) if large
+              else _in_domain(rows[3], rows[4]))
+        out = mx.where(ok[:, None], out, mx.nan)
     elif contact:
         # the split depends on the parameters alone: once per set
         split = _eclipse_contacts(*rows, ew=ew, large=large)

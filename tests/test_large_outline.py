@@ -575,3 +575,65 @@ def test_kink_kernel_matches_the_graph(r, f, theta, b):
     got = got[np.isfinite(got)]
     assert len(got) == len(ref)
     assert np.abs(got - ref).max() < 3e-5
+
+
+ECL_CASES = [dict(r=2.0, f=0.3, theta=0.4, b=0.4), dict(r=0.9, f=0.5, theta=1.1, b=0.3),
+             dict(r=2.0, f=0.3, theta=0.4, b=0.4, secosw=0.3, sesinw=0.2)]
+
+
+def _ecl(dtype, **kw):
+    tau = 0.5 * P + np.linspace(-0.25, 0.25, 401)
+    with mx.stream(mx.gpu if dtype == mx.float32 else mx.cpu):
+        out = el.flux_dev_from_tau(mx.array(tau, dtype=dtype), P, A_RS, kw.pop("b"),
+                                   kw.pop("r"), transittype="secondary", fp=1.0, **kw)
+        mx.eval(out)
+    return np.asarray(out, dtype=np.float64)
+
+
+@pytest.mark.skipif(not GPU, reason="needs Metal")
+@pytest.mark.parametrize("rule", KRULES, ids=["none", "contact", "super"])
+@pytest.mark.parametrize("case", ECL_CASES, ids=["oblate", "four-crossing", "ecc"])
+def test_eclipse_kernel_matches_fp64(case, rule):
+    """The visible fraction (fp = 1): float32's own error, ~1e-6 at the
+    four-crossing case's limb tangencies (the fp32 graph's too)."""
+    ref = _ecl(mx.float64, **dict(case, **rule))
+    got = _ecl(mx.float32, **dict(case, **rule))
+    assert ref.min() < 0.9
+    assert np.abs(got - ref).max() < 3e-6
+
+
+@pytest.mark.skipif(not GPU, reason="needs Metal")
+@pytest.mark.parametrize("rule", KRULES[:2], ids=["none", "contact"])
+def test_eclipse_kernel_gradients_match_fp64(rule):
+    tau = 0.5 * P + np.linspace(-0.25, 0.25, 401)
+    ct = np.random.default_rng(1).normal(size=tau.size)
+
+    def grads(dt, st):
+        with mx.stream(st):
+            T, C = mx.array(tau, dtype=dt), mx.array(ct, dtype=dt)
+
+            def L(v):
+                return mx.sum(C * el.flux_dev_from_tau(
+                    T, v[0], v[1], v[2], v[3], f=v[4], theta=v[5],
+                    transittype="secondary", fp=1.0, large_occultor=True,
+                    secosw=0.3, sesinw=0.2, **rule))
+            g = mx.grad(L)(mx.array([P, A_RS, 0.4, 2.0, 0.3, 0.4], dtype=dt))
+            mx.eval(g)
+        return np.asarray(g, dtype=np.float64)
+    g64, g32 = grads(mx.float64, mx.cpu), grads(mx.float32, mx.gpu)
+    assert np.abs(g32 - g64).max() < 2e-5 * np.abs(g64).max()
+
+
+@pytest.mark.skipif(not GPU, reason="needs Metal")
+def test_small_planets_keep_their_eclipse_kernel_sources():
+    from elome import metal_oblate as MO
+    for orbit in ("circ", "ecc"):
+        small = MO._ecl_ob_header(orbit)
+        assert "_lg" not in small and small == MO._ecl_ob_header(orbit, False)
+        assert "ob_ecl_vis_d_lg" in MO._ecl_ob_header(orbit, True)
+        for body in (MO._ECL_OB_FWD, MO._ECL_OB_VJP):
+            assert "_lg(" not in MO._ecl_ob_src(body, orbit)
+            assert "_lg(" in MO._ecl_ob_src(body, orbit, True)
+        for body in (MO._ECL_OB_C_FWD, MO._ECL_OB_C_VJP):
+            assert "ne < 4" in MO._ecl_ob_c_src(body, orbit, True)
+            assert "ne < 4" not in MO._ecl_ob_c_src(body, orbit)

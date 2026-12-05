@@ -21,10 +21,10 @@ every release is tagged `vX.Y.Z` in git.
   position, from $4\times10^{-7}$ at `rp = 1.5` to $2\times10^{-6}$ at
   7.28. The contact rule splits each exposure where the number of limb
   crossings changes.
-- The float32 GPU kernels carry the general form for transits, built
-  only into the kernels of a planet that needs it, with a kernel of its
-  own for the contact rule's kinks; a secondary eclipse of such a planet
-  runs on the MLX graph. Host values and `TransitModel`
+- The float32 GPU kernels carry the general form, for transits and
+  secondary eclipses, built only into the kernels of a planet that needs
+  it, with a kernel of its own for the contact rule's kinks. Host values
+  and `TransitModel`
   choose for themselves; an MLX array passed to `flux_dev_from_tau`
   takes the general form with `large_occultor=True` and gives NaN beyond
   the domain without it. A planet inside the domain runs exactly as
