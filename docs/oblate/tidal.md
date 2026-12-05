@@ -224,8 +224,6 @@ hybrid law. `ellc` has no twist, so `theta` is 0 in any comparison.
   would have to turn to keep it there, and the shape responds at once to the
   separation. Both are taken as given.
 - On an eccentric orbit $q$ has a narrower range, given above.
-- A planet beyond the two-crossing limit runs on the MLX graph, not the
-  float32 GPU kernels.
 
 ## Accuracy and cost
 

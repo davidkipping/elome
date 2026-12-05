@@ -1056,8 +1056,7 @@ def flux_dev_from_tau_oblate(tau, period, a, b, r, f, theta, law, u,
     ``mass_ratio`` (None: no offset). ``large_occultor``: whether the
     outline may leave the two-crossing domain (oblate._large_outline,
     _large_tidal), for array values; host values decide for themselves.
-    Such a planet runs the graph, whose general form the Metal kernels do
-    not have."""
+    The Metal kernels take its general form too (metal_oblate, large)."""
     from .metal_hybrid import _canon_w
     law = get_law(law)
     if tau.ndim not in (1, 2):
@@ -1108,14 +1107,16 @@ def flux_dev_from_tau_oblate(tau, period, a, b, r, f, theta, law, u,
             pc[1], pc[2] = _tidal_offset(pc[1], pc[2], pc[3], pc[4], cm)
     w2d = (None if basis else
            _canon_w(u, n, law.n_w, tau2d.dtype, law.name))
-    if (use_metal and not large and tau2d.dtype == mx.float32
-            and M._gpu_stream_active() and M.metal_available()):
+    if (use_metal and tau2d.dtype == mx.float32 and M._gpu_stream_active()
+            and M.metal_available()):
         from .metal_oblate import flux_dev_from_tau_oblate_kernel
         from .oblate import _in_domain
         out = flux_dev_from_tau_oblate_kernel(
             tau2d, *pc[:6], w2d, exp_time, mode, n_gl, n_sub, law,
-            basis=basis, k=kh[0], h=kh[1], ew=ew, tidal=tidal, cm=cm)
-        ok = (dom if tidal else _in_domain(pc[3], pc[4]))[:, None]
+            basis=basis, k=kh[0], h=kh[1], ew=ew, tidal=tidal, cm=cm,
+            large=large)
+        ok = (dom if tidal else (((pc[4] >= 0.0) & (pc[4] < 1.0)) if large
+                                 else _in_domain(pc[3], pc[4])))[:, None]
         out = mx.where(ok[..., None] if basis else ok, out, mx.nan)
     else:
         # the contact rule's contacts depend on the parameters alone: once

@@ -82,8 +82,11 @@ cuts the ellipse at every limb crossing, integrates each piece inside
 the star and each arc of the limb inside the ellipse, and covers the case
 where the star is wholly hidden. For an outline larger than the star the
 even terms are integrated along each arc by Gauss-Legendre, because
-their Fourier sums cancel there. This general form runs on the MLX graph
-in both precisions; the GPU kernels do not have it.
+their Fourier sums cancel there. In float32 the GPU kernels carry this
+general form too, built only into the kernels of a planet that needs it,
+and split the contact rule's exposures where the number of limb
+crossings changes. A secondary eclipse of such a planet runs on the MLX
+graph.
 
 Which form a call takes:
 

@@ -970,6 +970,333 @@ inline void ob_cols_bd(float X, float Y, float r, float fl, float cth,
 }
 """
 
+_OB_LG_FN = r"""
+// =============== an outline beyond the two-crossing domain ===============
+// oblate._generator_cols_large per point: the ellipse cut at every limb
+// crossing (up to four), each sub-arc inside the star integrated (even
+// moments by their Fourier sums, or by Gauss-Legendre along the arc when
+// the outline is larger than the star, where those cancel; poles by
+// partial fractions) with its gradient-only corner terms, and each limb
+// arc inside the ellipse as h(1) times its angle. Membership is read at
+// three points of an arc, the reading farthest from its boundary
+// (oblate._decisive), never near a crossing. Built only into the kernels
+// of a planet that may leave the domain (metal_oblate._header(large=True)).
+constant float OB_LG_SAMPLE[3] = {0.5f, 0.25f, 0.75f};
+constant float OB_LG_AL[3][3] = {{0.5f, 0.0f, 0.0f}, {0.5f, -0.25f, 0.0f},
+                                 {0.5f, -0.5f, 1.0f / 6.0f}};
+
+inline void ob_lg_sort(thread float *v, int n) {
+    for (int i = 1; i < n; ++i) {
+        float key = v[i];
+        int j = i - 1;
+        while (j >= 0 && v[j] > key) { v[j + 1] = v[j]; --j; }
+        v[j + 1] = key;
+    }
+}
+
+// every limb crossing on the ellipse's parameter, sorted (oblate.
+// _limb_candidates): candidates from D's roots at level 1, polished by
+// guarded Newton, accepted on the residue, tangent pairs dropped together
+inline int ob_lg_limb(float x0, float y0, float a, float b, thread float *ph) {
+    float S0 = x0 * x0 + y0 * y0 + 0.5f * (a * a + b * b);
+    float2 S1 = float2(a * x0, -(b * y0));
+    float S2 = 0.25f * (a * a - b * b);
+    float2 z[4];
+    if (ob_use_ferrari(S1, S2)) ob_roots_ferrari(S0, S1, S2, 1.0f, z);
+    else                        ob_roots_qr(S0, S1, S2, 1.0f, z);
+    float sc = 1.0f + (fabs(x0) + a) * (fabs(x0) + a)
+                    + (fabs(y0) + b) * (fabs(y0) + b);
+    float phis[4]; bool valid[4];
+    for (int i = 0; i < 4; ++i) {
+        bool cand = fabs(cab(z[i]) - 1.0f) < OB_ZTOL;
+        float phi = cand ? carg(z[i]) : 0.0f;
+        float g, dg;
+        ob_g_dg(phi, x0, y0, a, b, &g, &dg);
+        for (int it = 0; it < 3; ++it) {
+            float trial = phi - ((fabs(dg) > 0.0f) ? g / dg : 0.0f);
+            float gt, dgt;
+            ob_g_dg(trial, x0, y0, a, b, &gt, &dgt);
+            if (fabs(gt) < fabs(g)) { phi = trial; g = gt; dg = dgt; }
+        }
+        phis[i] = ob_mod2pi(phi);
+        valid[i] = cand && (fabs(g) <= OB_GTOL * sc);
+    }
+    bool drop[4] = {false, false, false, false};
+    for (int i = 0; i < 4; ++i)
+        for (int j = i + 1; j < 4; ++j) {
+            float d = fabs(ob_mod2pi(phis[i] - phis[j] + MP_PI) - MP_PI);
+            if (valid[i] && valid[j] && d < OB_PAIRTOL) { drop[i] = true; drop[j] = true; }
+        }
+    int cnt = 0;
+    for (int i = 0; i < 4; ++i)
+        if (valid[i] && !drop[i]) ph[cnt++] = phis[i];
+    ob_lg_sort(ph, cnt);
+    return cnt;
+}
+
+// the detached part of one point
+struct ob_lg_fz {
+    bool on;                         // the outline can reach the star
+    int n;                           // limb crossings
+    float lp[4];                     // their parameters, sorted
+    float2 z[HYB_K * 4];             // each pole level's roots
+};
+
+inline void ob_lg_solve(float x0, float y0, float A, float B,
+                        thread ob_lg_fz &fz) {
+    fz.n = 0;
+    float d = metal::precise::sqrt(x0 * x0 + y0 * y0);
+    fz.on = d - A < 1.0f;
+    if (!fz.on) return;
+    fz.n = ob_lg_limb(x0, y0, A, B, fz.lp);
+    float S0 = x0 * x0 + y0 * y0 + 0.5f * (A * A + B * B);
+    float2 S1 = float2(A * x0, -(B * y0));
+    float S2 = 0.25f * (A * A - B * B);
+    bool fer = ob_use_ferrari(S1, S2);
+    for (int k = 0; k < HYB_K; ++k) {
+        thread float2 *zk = &fz.z[4 * k];
+        float pk = 1.0f + HYB_POLE[k];
+        if (fer || k == 0) {
+            if (fer) ob_roots_ferrari(S0, S1, S2, pk, zk);
+            else     ob_roots_qr(S0, S1, S2, pk, zk);
+        } else {                                    // from the level before
+            for (int i = 0; i < 4; ++i) zk[i] = fz.z[4 * (k - 1) + i];
+            ob_roots_warm(S0, S1, S2, pk, zk);
+        }
+    }
+}
+
+// one arc's generator integrals [mu^0, mu^2, mu^4, P_k...] (the oblate
+// partial branch without the star term; metal_rings.rg_arc for one
+// non-circular outline, its large-outline form always in)
+template <typename T>
+inline void ob_lg_arc(T x0, T y0, T A, T S0, cx<T> S1, T S2, T K0, cx<T> K1,
+                      thread const cx<T> *c0, thread const cx<T> *c1,
+                      thread const cx<T> *c2, thread const float2 *zall,
+                      float lo, float hi, thread T *out) {
+    float mid = 0.5f * (lo + hi), hlf = 0.5f * (hi - lo);
+    T E[3];
+    if (t_val(A) > 1.0f) {
+        // Gauss-Legendre along the arc (oblate._even_arc_gl): every factor
+        // of order 1 on an arc on the star, B from K0 = A B
+        const float gx[16] = {-9.894009350e-01f, -9.445750231e-01f, -8.656312024e-01f, -7.554044084e-01f, -6.178762444e-01f, -4.580167777e-01f, -2.816035508e-01f, -9.501250984e-02f, 9.501250984e-02f, 2.816035508e-01f, 4.580167777e-01f, 6.178762444e-01f, 7.554044084e-01f, 8.656312024e-01f, 9.445750231e-01f, 9.894009350e-01f};
+        const float gw[16] = {2.715245941e-02f, 6.225352394e-02f, 9.515851168e-02f, 1.246289713e-01f, 1.495959888e-01f, 1.691565194e-01f, 1.826034150e-01f, 1.894506105e-01f, 1.894506105e-01f, 1.826034150e-01f, 1.691565194e-01f, 1.495959888e-01f, 1.246289713e-01f, 9.515851168e-02f, 6.225352394e-02f, 2.715245941e-02f};
+        T Bq = K0 / A;
+        for (int p = 0; p < 3; ++p) E[p] = T(0.0f);
+        for (int j = 0; j < 16; ++j) {
+            float ph = lo + hlf * (1.0f + gx[j]);
+            float sq = metal::precise::sin(ph), cq = metal::precise::cos(ph);
+            T x = x0 + A * cq, y = y0 + Bq * sq;
+            T sv = x * x + y * y;
+            T wK = (hlf * gw[j]) * (x * (Bq * cq) + y * (A * sq));
+            E[0] = E[0] + wK;
+            E[1] = E[1] + wK * sv;
+            E[2] = E[2] + wK * sv * sv;
+        }
+    } else {
+        for (int p = 0; p < 3; ++p) {
+            int mmax = 2 * p + 1;
+            T acc = ((p == 0) ? c0[0].re : ((p == 1) ? c1[0].re : c2[0].re)) * (hi - lo);
+            for (int m = 1; m <= mmax; ++m) {
+                cx<T> cm_ = (p == 0) ? c0[m] : ((p == 1) ? c1[m] : c2[m]);
+                float2 em = cexpi_live((float)m * mid);
+                float sm = metal::precise::sin((float)m * hlf);
+                acc = acc + (4.0f / (float)m) * sm * (cm_.re * em.x - cm_.im * em.y);
+            }
+            E[p] = acc;
+        }
+    }
+    for (int n = 0; n < 3; ++n) {
+        T acc = T(0.0f);
+        for (int p = 0; p <= n; ++p) acc = acc + OB_LG_AL[n][p] * E[p];
+        out[n] = acc;
+    }
+    float2 w1 = cexpi_live(lo), w2 = cexpi_live(hi);
+    for (int k = 0; k < HYB_K; ++k) {
+        float p = 1.0f + HYB_POLE[k];
+        thread const float2 *z0 = &zall[4 * k];
+        int pj[2], pl[2];
+        bool pg[2];
+        ob_pairs(z0, lo, hi, pj, pl, pg);
+        bool used[4] = {false, false, false, false};
+        for (int r = 0; r < 2; ++r)
+            if (pg[r]) { used[pj[r]] = true; used[pl[r]] = true; }
+        cx<T> ell = c_const<T>(float2(0.0f));
+        for (int q = 0; q < 4; ++q) {
+            if (used[q]) continue;
+            if (cab(z0[q]) > OB_RECIP) {
+                float m = cab(z0[q]);
+                float2 wf = (z0[q] / m) / m;
+                float S0f = t_val(S0), S2f = t_val(S2);
+                float2 S1f = c_val(S1);
+                for (int it = 0; it < 2; ++it)
+                    wf = wf - cdiv(ob_D(wf, S0f, S1f, S2f, p),
+                                   ob_dD(wf, S0f, S1f, S2f, p));
+                cx<T> w = ob_live(wf, S0, S1, S2, p);
+                cx<T> dDw = ob_dDt(w, S0, S1, S2, p);
+                if (ca2(c_val(dDw)) == 0.0f) continue;
+                cx<T> R = -c_i(c_conj(ob_Nt(w, K0, K1) / dDw));
+                cx<T> one = c_const<T>(float2(1.0f, 0.0f));
+                cx<T> a2 = one - c_const<T>(w2) * c_conj(w);
+                cx<T> a1 = one - c_const<T>(w1) * c_conj(w);
+                ell = ell + R * cx<T>(c_logabs(a2) - c_logabs(a1),
+                                      c_arg(a2) - c_arg(a1));
+                continue;
+            }
+            cx<T> z = ob_live(z0[q], S0, S1, S2, p);
+            cx<T> dD = ob_dDt(z, S0, S1, S2, p);
+            if (ca2(c_val(dD)) == 0.0f) continue;
+            cx<T> R = -(ob_Nt(z, K0, K1) / c_i(dD));
+            ell = ell + R * ob_dlog(z, lo, hi, cab(z0[q]) < 1.0f, w1, w2);
+        }
+        cx<T> dc[5] = {c_real(S2), c_conj(S1), c_real(S0 - p), S1, c_real(S2)};
+        for (int r = 0; r < 2; ++r) {
+            if (!pg[r]) continue;
+            float2 z1 = z0[pj[r]], z2 = z0[pl[r]];
+            float2 sig0 = z1 + z2, pi0 = cm(z1, z2);
+            ob_pair_polish(dc, &sig0, &pi0);
+            cx<T> sig, pi_;
+            ob_bairstow(dc, sig0, pi0, &sig, &pi_);
+            cx<T> Q2 = dc[0];
+            cx<T> Q1 = S1 + sig * Q2;
+            cx<T> Q0 = sig * Q1 + c_real(S0 - p) - pi_ * Q2;
+            cx<T> aN = K1 * sig + c_real(K0);
+            cx<T> bN = c_conj(K1) - K1 * pi_;
+            cx<T> aQ = Q2 * sig + Q1;
+            cx<T> bQ = Q0 - Q2 * pi_;
+            cx<T> den = aQ * aQ * pi_ + aQ * bQ * sig + bQ * bQ;
+            if (ca2(c_val(den)) == 0.0f) den = c_const<T>(float2(1.0f, 0.0f));
+            cx<T> Acoef = c_i((aN * bQ - bN * aQ) / den);
+            cx<T> Ccoef = c_scf(c_i((c_scf(aN * aQ * pi_, 2.0f)
+                                     + (aN * bQ + bN * aQ) * sig
+                                     + c_scf(bN * bQ, 2.0f)) / den), 0.5f);
+            cx<T> W1 = c_const<T>(w1), W2 = c_const<T>(w2);
+            cx<T> qh = W2 * W2 - sig * W2 + pi_;
+            cx<T> ql = W1 * W1 - sig * W1 + pi_;
+            T darg = c_arg(qh / ql);
+            float rough = t_val(ob_dlog(c_const<float>(z1), lo, hi,
+                                        cab(z1) < 1.0f, w1, w2).im)
+                        + t_val(ob_dlog(c_const<float>(z2), lo, hi,
+                                        cab(z2) < 1.0f, w1, w2).im);
+            float wind = metal::rint((rough - t_val(darg)) / MP_TWO_PI);
+            cx<T> LQ = cx<T>(c_logabs(qh) - c_logabs(ql), darg + MP_TWO_PI * wind);
+            cx<T> Delta = c_scf(sig * sig, 0.25f) - pi_;
+            cx<T> c = c_scf(sig, 0.5f);
+            cx<T> Jd = ob_J(W2 - c, Delta) - ob_J(W1 - c, Delta);
+            ell = ell + c_scf(Acoef * LQ, 0.5f) + Ccoef * Jd;
+        }
+        out[3 + k] = ell.re / (2.0f * p);
+    }
+}
+
+// the arc's gradient-only corner terms, h(s) [C(lo) - C(hi)] per column
+template <typename T>
+inline void ob_lg_corner(T x0, T y0, T A, T B, float x0f, float y0f, float Af,
+                         float Bf, float lo, float hi, thread T *out) {
+    float cl = metal::precise::cos(lo), sl = metal::precise::sin(lo);
+    float ch = metal::precise::cos(hi), sh = metal::precise::sin(hi);
+    float xl = x0f + Af * cl, yl = y0f + Bf * sl;
+    float xh = x0f + Af * ch, yh = y0f + Bf * sh;
+    T vlo = xl * (y0 + B * sl) - yl * (x0 + A * cl);
+    T vhi = xh * (y0 + B * sh) - yh * (x0 + A * ch);
+    vlo = vlo - t_nograd(vlo);
+    vhi = vhi - t_nograd(vhi);
+    float slo = xl * xl + yl * yl, shi = xh * xh + yh * yh;
+    for (int n = 0; n < 3; ++n) {
+        float hl = 0.0f, hh = 0.0f;
+        for (int p = n; p >= 0; --p) { hl = hl * slo + OB_LG_AL[n][p]; hh = hh * shi + OB_LG_AL[n][p]; }
+        out[n] = hl * vlo - hh * vhi;
+    }
+    for (int k = 0; k < HYB_K; ++k) {
+        float p = 1.0f + HYB_POLE[k];
+        out[3 + k] = vlo / (2.0f * p * (p - slo)) - vhi / (2.0f * p * (p - shi));
+    }
+}
+
+// the occulted generators of one point
+template <typename T>
+inline void ob_lg_eval(T x0, T y0, T A, T B, thread const ob_lg_fz &fz,
+                       float x0f, float y0f, float Af, float Bf,
+                       thread T *occ) {
+    for (int c = 0; c < HYB_NGEN; ++c) occ[c] = T(0.0f);
+    if (!fz.on) return;
+    T S0 = x0 * x0 + y0 * y0 + 0.5f * (A * A + B * B);
+    cx<T> S1 = cx<T>(A * x0, -(B * y0));
+    T S2 = 0.25f * (A * A - B * B);
+    T K0 = A * B;
+    cx<T> K1 = cx<T>(0.5f * (B * x0), -0.5f * (A * y0));
+    cx<T> sgm[5] = {c_real(S2), c_conj(S1), c_real(S0), S1, c_real(S2)};
+    cx<T> c0[2] = {c_real(K0), K1};
+    cx<T> c1[4], c2[6];
+    for (int m = 0; m < 4; ++m) {
+        cx<T> acc = c_const<T>(float2(0.0f));
+        for (int j = -2; j <= 2; ++j) {
+            int q = m - j;
+            if (q < -1 || q > 1) continue;
+            cx<T> v = (q >= 0) ? c0[q] : c_conj(c0[-q]);
+            acc = acc + sgm[j + 2] * v;
+        }
+        c1[m] = acc;
+    }
+    for (int m = 0; m < 6; ++m) {
+        cx<T> acc = c_const<T>(float2(0.0f));
+        for (int j = -2; j <= 2; ++j) {
+            int q = m - j;
+            if (q < -3 || q > 3) continue;
+            cx<T> v = (q >= 0) ? c1[q] : c_conj(c1[-q]);
+            acc = acc + sgm[j + 2] * v;
+        }
+        c2[m] = acc;
+    }
+    int n = fz.n;
+    int na = (n == 0) ? 1 : n;
+    for (int i = 0; i < na; ++i) {
+        float lo = (n == 0) ? 0.0f : fz.lp[i];
+        float hi = (n == 0) ? MP_TWO_PI : ((i + 1 < n) ? fz.lp[i + 1] : fz.lp[0] + MP_TWO_PI);
+        if (!(hi > lo)) continue;
+        float mstar = 0.0f;
+        for (int t = 0; t < 3; ++t) {
+            float ang = lo + OB_LG_SAMPLE[t] * (hi - lo);
+            float xs = x0f + Af * metal::precise::cos(ang);
+            float ys = y0f + Bf * metal::precise::sin(ang);
+            float m = 1.0f - (xs * xs + ys * ys);
+            if (t == 0 || fabs(m) > fabs(mstar)) mstar = m;
+        }
+        if (!(mstar > 0.0f)) continue;
+        T val[HYB_NGEN], cor[HYB_NGEN];
+        ob_lg_arc(x0, y0, A, S0, S1, S2, K0, K1, c0, c1, c2, fz.z, lo, hi, val);
+        ob_lg_corner(x0, y0, A, B, x0f, y0f, Af, Bf, lo, hi, cor);
+        for (int c = 0; c < HYB_NGEN; ++c) occ[c] = occ[c] + val[c] + cor[c];
+    }
+    // the star's limb arcs inside the ellipse
+    float th[4];
+    for (int i = 0; i < n; ++i)
+        th[i] = ob_mod2pi(metal::precise::atan2(
+            y0f + Bf * metal::precise::sin(fz.lp[i]),
+            x0f + Af * metal::precise::cos(fz.lp[i])));
+    ob_lg_sort(th, n);
+    for (int i = 0; i < na; ++i) {
+        float lo = (n == 0) ? 0.0f : th[i];
+        float hi = (n == 0) ? MP_TWO_PI : ((i + 1 < n) ? th[i + 1] : th[0] + MP_TWO_PI);
+        if (!(hi > lo)) continue;
+        float mk = 0.0f;
+        for (int t = 0; t < 3; ++t) {
+            float ang = lo + OB_LG_SAMPLE[t] * (hi - lo);
+            float u = (metal::precise::cos(ang) - x0f) / Af;
+            float v = (metal::precise::sin(ang) - y0f) / Bf;
+            float m = 1.0f - (u * u + v * v);
+            if (t == 0 || fabs(m) > fabs(mk)) mk = m;
+        }
+        if (!(mk > 0.0f)) continue;
+        float dth = hi - lo;
+        for (int c = 0; c < 3; ++c)
+            occ[c] = occ[c] + dth / (2.0f * ((float)c + 1.0f));
+        for (int k = 0; k < HYB_K; ++k)
+            occ[3 + k] = occ[3 + k] + dth / (2.0f * (1.0f + HYB_POLE[k]) * HYB_POLE[k]);
+    }
+}
+"""
+
 _OB_CONST = {
     "OB_BALANCE": "4", "OB_SWEEP4": "6", "OB_SWEEP3": "5", "OB_ABERTH": "8",
     "OB_NSERIES": "18", "OB_ZTOL": "3e-3f", "OB_GTOL": "1e-5f",
@@ -1021,14 +1348,50 @@ _TRI_SPH_RETURN = """    float g4r = 0.0f;
 """.replace("TRI_F1", _TRI_F1)
 
 
-def _ob_header(law) -> str:
+def _ob_header(law, large=False) -> str:
     head, tail = _OB_FN.split(_LIVE_SPLIT)
     src = head.replace("metal::precise::", "metal::fast::") + _LIVE_SPLIT + tail
     for k, v in _OB_CONST.items():
         src = src.replace(k, v)
     assert "OB_" not in src.replace("ob_", "").replace("OB_PJ", "").replace(
         "OB_PL", ""), "unexpanded oblate constant"
-    return _hyb_header(law) + M._subst(src)
+    return _hyb_header(law, large) + M._subst(src)
+
+
+# The general form's columns: ob_cols and ob_cols_bd, as the header holds
+# them (a locked planet's d/dtheta below f_sw included), on the general
+# form's solve and evaluation, whose signatures are ob_solve's and
+# ob_eval's.
+_COLS_START = "inline void ob_cols(float X"
+_LG_RENAMES = (("inline void ob_cols(", "inline void ob_cols_lg("),
+               ("inline void ob_cols_bd(", "inline void ob_cols_bd_lg("),
+               ("ob_frozen ", "ob_lg_fz "), ("ob_solve(", "ob_lg_solve("),
+               ("ob_eval<", "ob_lg_eval<"))
+# ... and every caller of them in the photometry and the kernel bodies
+_LG_CALLS = (("ob_cols(", "ob_cols_lg("), ("ob_cols_bd(", "ob_cols_bd_lg("))
+
+
+def _lg_cols(ob):
+    """ob_cols_lg and ob_cols_bd_lg from the oblate header's own text."""
+    assert ob.count(_COLS_START) == 1
+    cols = ob[ob.index(_COLS_START):]
+    for old, new in _LG_RENAMES:
+        assert old in cols, old
+        cols = cols.replace(old, new)
+    return cols
+
+
+def _lg_calls(src):
+    for old, new in _LG_CALLS:
+        src = src.replace(old, new)
+    return src
+
+
+def _lg_fn():
+    src = _OB_LG_FN
+    for k, v in _OB_CONST.items():
+        src = src.replace(k, v)
+    return M._subst(src)
 
 
 # ---------------------------------------------------------------------------
@@ -1591,6 +1954,26 @@ _TRI_TH = ("            for (int k = 0; k < NTH; ++k) a_th[k] += w * "
            "(g[0] * dXt[k] + g[1] * dYt[k]);\n")
 
 
+# The contact rule for an outline beyond the two-crossing domain splits each
+# exposure at the earliest four of its kinks inside it (oblate_tau.
+# _large_kinks, as tau offsets; +inf in unused slots), as the graph's
+# _exposure_nodes_kinks.
+_LG_EDGES = """
+    float t1 = tau0 - hw_exp, t2 = tau0 + hw_exp;
+    float edge[6]; float dedge[6];
+    edge[0] = t1;  dedge[0] = 1.0f;
+    edge[5] = t2;  dedge[5] = 1.0f;
+    {
+        int ne = 0;
+        for (int c = 0; c < NKINK; ++c) {
+            float kt = cs[y * NKINK_U + (uint)c];
+            if (kt > t1 && kt < t2 && ne < 4) { edge[1 + ne] = kt; dedge[1 + ne] = 0.0f; ++ne; }
+        }
+        for (int c = ne; c < 4; ++c) { edge[1 + c] = t2; dedge[1 + c] = 1.0f; }
+    }
+"""
+
+
 def _tri_vjp(body, plug):
     assert body.count(_TRI_PHI) == 1 and body.count(_TRI_TH) == 1
     chain = ("            float g_nu, g_ci;\n"
@@ -1606,9 +1989,15 @@ def _nslot(law, orbit, basis):
     return 4 + _OB_ORBITS[orbit]["nth"] + (0 if basis else get_law(law).n_w)
 
 
-def _src(body: str, orbit: str, law, basis: bool, vjp: bool) -> str:
+def _src(body: str, orbit: str, law, basis: bool, vjp: bool,
+         large: bool = False) -> str:
     import re
     plug = _OB_ORBITS[orbit]
+    if large:
+        from .oblate_tau import _N_EVENTS
+        assert body.count(M._TAU_EDGES) == 1
+        body = body.replace(M._TAU_EDGES, _LG_EDGES.replace(
+            "NKINK_U", f"{_N_EVENTS}u").replace("NKINK", str(_N_EVENTS)))
     nth = plug["nth"]
     nw = 0 if basis else get_law(law).n_w
     if plug.get("tidal") and vjp:
@@ -1642,53 +2031,62 @@ def _src(body: str, orbit: str, law, basis: bool, vjp: bool) -> str:
     for marker in ("ORB_", "TH_LIVE", "NTH", "NSLOT", "EVAL", "NACC", "NWS",
                    "W_LOADS", "CT_LOAD", "TRI_"):
         assert marker not in s, f"unexpanded {marker} in oblate tau kernel"
+    if large:
+        s = _lg_calls(s)
     return M._tau_src(s)
 
 
-def _header(law, orbit):
+def _header(law, orbit, large=False):
     hdr = M._HEADER + M._phot_header()
     if orbit in ("ecc", "eccew", "triecc", "trieccew"):
         hdr += M._ecc_header()
         hdr += M._subst(_OB_ECC_FN.replace("SOLVE", M._SOLVE))
     hdr += M._subst(_OB_ORBIT_FN)
-    ob = _ob_header(law)
+    ob = _ob_header(law, large)
     if orbit.startswith("tri"):
         hdr += M._subst(_OB_TRI_FN)
         # d/dtheta below f_sw (_TRI_SPH_RETURN)
         assert ob.count(_SPH_RETURN) == 1 and ob.count(_G4_LINE) == 1
         ob = (ob.replace(_SPH_RETURN, _TRI_SPH_RETURN)
                 .replace(_G4_LINE, _TRI_G4_LINE))
+    if large:
+        return hdr + ob + _lg_fn() + _lg_cols(ob) + _lg_calls(M._subst(_OB_PHOT_FN))
     return hdr + ob + M._subst(_OB_PHOT_FN)
 
 
-def _get_kernels(law, orbit: str, basis: bool):
+def _get_kernels(law, orbit: str, basis: bool, large: bool = False):
+    """``large``: the general form beyond the two-crossing domain, with the
+    contact rule split at the kinks (_LG_EDGES); without it the sources are
+    exactly what they were."""
     law = get_law(law)
-    key = ("obl", law.definition, orbit, basis)
+    key = ("obl", law.definition, orbit, basis) + (("large",) if large else ())
     if key not in M._kernels:
-        hdr = _header(law, orbit)
+        hdr = _header(law, orbit, large)
         ins = (["taui", "perin", "ain"] + _OB_ORBITS[orbit]["inputs"]
                + ["rin", "fin", "thin"] + ([] if basis else ["win"])
                + ["cs", "xg", "wg", "expt", "mode", "ngl", "nsub", "npts"])
-        tag = f"{_law_tag(law)}_{orbit}{'_b' if basis else ''}"
+        tag = (f"{_law_tag(law)}_{orbit}{'_b' if basis else ''}"
+               f"{'_large' if large else ''}")
         M._kernels[key] = (
             mx.fast.metal_kernel(
                 name=f"mp_otau_fwd_{tag}", input_names=ins,
                 output_names=["out"], header=hdr,
-                source=_src(_OB_FWD, orbit, law, basis, False)),
+                source=_src(_OB_FWD, orbit, law, basis, False, large)),
             mx.fast.metal_kernel(
                 name=f"mp_otau_vjp_{tag}", input_names=ins[:-1] + ["ct", "npts"],
                 output_names=["gtau", "gpar"], header=hdr,
-                source=_src(_OB_VJP, orbit, law, basis, True)))
+                source=_src(_OB_VJP, orbit, law, basis, True, large)))
     return M._kernels[key]
 
 
-def _make_core(law, exp_time, mode, n_gl, n_sub, orbit, basis):
+def _make_core(law, exp_time, mode, n_gl, n_sub, orbit, basis, large=False):
     """custom_function over the oblate tau kernels. Primals:
     (tau2d, period, a, shape, r, f, theta, [w2d,] cs) -- metal_hybrid's,
-    with the per-chain flattening and sky angle after r."""
+    with the per-chain flattening and sky angle after r; with ``large``,
+    cs holds the kinks."""
     law = get_law(law)
     key = ("obl", law.definition, orbit, bool(basis), float(exp_time),
-           int(mode), int(n_gl), int(n_sub))
+           int(mode), int(n_gl), int(n_sub)) + (("large",) if large else ())
     if key in M._tau_cores:
         return M._tau_cores[key]
     from .exposure import gauss_legendre
@@ -1704,7 +2102,7 @@ def _make_core(law, exp_time, mode, n_gl, n_sub, orbit, basis):
         tau2d = primals[0]
         n, m = tau2d.shape
         xg, wg = _static(tau2d.dtype)
-        k = _get_kernels(law, orbit, basis)[0]
+        k = _get_kernels(law, orbit, basis, large)[0]
         out = k(inputs=[*primals, xg, wg, exp_time, mode, n_gl, n_sub, int(m)],
                 output_shapes=[(n, m, ncol) if basis else (n, m)],
                 output_dtypes=[mx.float32],
@@ -1717,7 +2115,7 @@ def _make_core(law, exp_time, mode, n_gl, n_sub, orbit, basis):
         n, m = tau2d.shape
         cols = (m + 31) // 32
         xg, wg = _static(tau2d.dtype)
-        k = _get_kernels(law, orbit, basis)[1]
+        k = _get_kernels(law, orbit, basis, large)[1]
         gtau, gpar = k(
             inputs=[*primals, xg, wg, exp_time, mode, n_gl, n_sub, ct, int(m)],
             output_shapes=[(n, m), (n, nslot, cols)],
@@ -1753,18 +2151,22 @@ def _make_core(law, exp_time, mode, n_gl, n_sub, orbit, basis):
 def flux_dev_from_tau_oblate_kernel(tau2d, per_c, a_c, b_c, r_c, f_c, th_c,
                                     w2d, exp_time, mode, n_gl, n_sub, law,
                                     basis=False, k=None, h=None, ew=False,
-                                    tidal=False, cm=None):
+                                    tidal=False, cm=None, large=False):
     """The fp32 kernel route of ``oblate_tau.flux_dev_from_tau_oblate``:
     canonical (n,) parameters in, (n, m) or (n, m, ncol) out. Contacts are
     the oblate per-side ones (detached), as tau offsets, solved only for
     the contact rule (the other rules never read them). ``ew``: (k, h)
     hold (e, w) (oblate_tau._orbit_consts). ``tidal``: (r_c, f_c, th_c)
     hold (rv, q, tw), cm the offset's coefficient; a circular chain's
-    (a_c, b_c) hold the offset already."""
+    (a_c, b_c) hold the offset already. ``large``: the outline may leave
+    the two-crossing domain -- the kernels' general form, and the contact
+    rule split at its kinks (large_kinks_kernel) rather than four
+    contacts."""
     from .oblate_tau import _contact_kh, _orbit_consts, _tidal_g, _tidal_r2
     n = tau2d.shape[0]
     ecc = k is not None
     contact = mode == M._INT_CONTACT and exp_time > 0.0
+    solve = large_kinks_kernel if large else contact_offsets_oblate_kernel
     if tidal and not ecc:
         # the slot takes r2: the map from rv is ordinary autodiff
         r_c = _tidal_r2(r_c, f_c)
@@ -1778,23 +2180,159 @@ def flux_dev_from_tau_oblate_kernel(tau2d, per_c, a_c, b_c, r_c, f_c, th_c,
             f_c = _tidal_g(q_c)
         if contact:
             kc, hc = _contact_kh(k, h, ew)
-            cs = contact_offsets_oblate_kernel(a_c, b_c, r_c, q_c, th_c, kc, hc,
-                                               ci, consts=consts, tidal=tidal,
-                                               cm=cm)
+            cs = solve(a_c, b_c, r_c, q_c, th_c, kc, hc, ci, consts=consts,
+                       tidal=tidal, cm=cm)
     else:
         shape = b_c
         if contact:
-            cs = contact_offsets_oblate_kernel(a_c, b_c, r_c, f_c, th_c,
-                                               tidal=tidal)
+            cs = solve(a_c, b_c, r_c, f_c, th_c, tidal=tidal)
     if contact:
         cs = mx.stop_gradient(cs * (per_c / (2.0 * math.pi))[:, None])
     else:
-        cs = mx.zeros((n, 4), dtype=tau2d.dtype)
+        cs = mx.zeros((n, 8 if large else 4), dtype=tau2d.dtype)
     orbit = "circ" if not ecc else ("eccew" if ew else "ecc")
     orbit = {"circ": "tri", "ecc": "triecc", "eccew": "trieccew"}[orbit] if tidal else orbit
-    core = _make_core(law, exp_time, mode, n_gl, n_sub, orbit, basis)
+    core = _make_core(law, exp_time, mode, n_gl, n_sub, orbit, basis, large)
     ws = () if basis else (w2d,)
     return core(tau2d, per_c, a_c, shape, r_c, f_c, th_c, *ws, cs)
+
+
+# ---------------------------------------------------------------------------
+# kinks of an outline beyond the two-crossing domain: one thread per chain
+# ---------------------------------------------------------------------------
+#
+# oblate_tau._large_kinks in one launch, as metal_rings' kinks for a ring:
+# the outline's limb-crossing count sampled across the window in which its
+# circumscribed circle can touch the star, every change bisected. The
+# orbits are the contact kernel's (a locked planet's outline at each phase).
+
+_OB_LG_KINK_FN = r"""
+inline int ob_lg_count(float phi, ORB_ARGS, float A, float B, float cth,
+                       float sth) {
+    float X, Y, dXp, dYp, dXt[NTH], dYt[NTH];
+    bool front;
+    ORB_XYD
+    ORB_SHAPE
+    if (!front) return 0;
+    float x0 = X * cth + Y * sth, y0 = -X * sth + Y * cth;
+    float tmp[4];
+    // never a circle (the quartic's leading coefficient): f >= f_sw
+    return ob_lg_limb(x0, y0, A, min(B, A * (1.0f - OB_FSW)), tmp);
+}
+"""
+
+_OB_LG_KINK_SRC = """
+    uint y = thread_position_in_grid.x;
+    if (y >= (uint)nchain) return;
+    float av = ain[y];
+ORB_LOAD
+    float r = rin[y], fl = fin[y], th = thin[y];
+    float sth = metal::precise::sin(th), cth = metal::precise::cos(th);
+    float sqf = metal::precise::sqrt(1.0f - max(fl, OB_FSW));
+    float A = r / sqf, B = r * sqf;
+    float lo = st[2u * y], hi = st[2u * y + 1u];
+    float pad = 0.02f * (hi - lo) + 1e-6f;
+    lo -= pad; hi += pad;
+    float ev[NKINK];
+    int nk = 0;
+    int prev = ob_lg_count(lo, ORB_PASS, A, B, cth, sth);
+    float pprev = lo;
+    for (int s = 1; s < NSAMPLE; ++s) {
+        float ph = lo + (hi - lo) * (float)s / (float)(NSAMPLE - 1);
+        int c = ob_lg_count(ph, ORB_PASS, A, B, cth, sth);
+        if (c != prev && nk < NKINK) {
+            float a = pprev, b = ph;
+            for (int it = 0; it < NBISECT; ++it) {
+                float m = 0.5f * (a + b);
+                if (ob_lg_count(m, ORB_PASS, A, B, cth, sth) == prev) a = m;
+                else b = m;
+            }
+            ev[nk++] = 0.5f * (a + b);
+        }
+        prev = c; pprev = ph;
+    }
+    for (int q = 0; q < NKINK; ++q)
+        out[(uint)NKINK * y + (uint)q] = (q < nk) ? ev[q] : INFINITY;
+"""
+
+
+def _lg_kink_kernel(law, orbit):
+    from .oblate_tau import _N_EVENTS, _N_SAMPLE
+    law = get_law(law)
+    key = ("obl-lg-kinks", law.definition, orbit)
+    if key not in M._kernels:
+        plug = _OB_CONTACT_ORBITS[orbit]
+
+        def fill(src):
+            shape = plug.get("shape", "")
+            src = (src.replace("    ORB_SHAPE\n",
+                               shape + (_TRI_CONTACT_SHAPE if shape else ""))
+                      .replace("ORB_ARGS", plug["args"])
+                      .replace("ORB_PASS", plug["pass_"])
+                      .replace("ORB_XYD", plug["xyd"])
+                      .replace("ORB_LOAD\n", plug["load"])
+                      .replace("NSAMPLE", str(_N_SAMPLE))
+                      .replace("NBISECT", "24")
+                      .replace("NKINK", str(_N_EVENTS))
+                      .replace("NTH", str(plug["nth"]))
+                      .replace("NORB_I", str(M.NORB))
+                      .replace("NORB_C", f"{M.NORB}u"))
+            for k, v in _OB_CONST.items():
+                src = src.replace(k, v)
+            for marker in ("ORB_", "NSAMPLE", "NBISECT", "NKINK", "NTH", "NORB"):
+                assert marker not in src, f"unexpanded {marker} in kink kernel"
+            return src
+        hdr = M._HEADER + M._phot_header()
+        if orbit in ("ecc", "triecc"):
+            hdr += M._ecc_header() + M._subst(_OB_ECC_FN.replace("SOLVE", M._SOLVE))
+        hdr += M._subst(_OB_ORBIT_FN)
+        if orbit.startswith("tri"):
+            hdr += M._subst(_OB_TRI_FN)
+        hdr += _ob_header(law) + _lg_fn() + M._subst(fill(_OB_LG_KINK_FN))
+        M._kernels[key] = mx.fast.metal_kernel(
+            name=f"mp_olgkinks_{_law_tag(law)}_{orbit}",
+            input_names=["ain"] + plug["inputs"] + ["rin", "fin", "thin", "st", "nchain"],
+            output_names=["out"], header=hdr, source=M._subst(fill(_OB_LG_KINK_SRC)))
+    return M._kernels[key]
+
+
+def large_kinks_kernel(a, b, r, f, theta, k=None, h=None, ci=None, consts=None,
+                       tidal=False, cm=None, law="hybrid2"):
+    """``oblate_tau._large_kinks`` in one fp32 kernel launch: (n,
+    _N_EVENTS) kink phases, sorted, +inf in unused slots; detached.
+    Arguments as contact_offsets_oblate_kernel's."""
+    from .exposure import contact_offsets
+    from .oblate_tau import _N_EVENTS, _tidal_bound, _tidal_g
+    a, b, r, f, theta = (mx.stop_gradient(v) for v in (a, b, r, f, theta))
+    if not tidal:
+        A = r / mx.sqrt(1.0 - f)
+    elif k is None:
+        A = 1.01 * r * mx.maximum(1.0 + 3.0 * f, 1.0 - f)
+    else:
+        A = _tidal_bound(r, f, mx.stop_gradient(k * k + h * h))
+    n = a.shape[0]
+    if k is None:
+        orbit, shape = ("tri" if tidal else "circ"), b
+        cA = contact_offsets(A, a, b)
+    else:
+        from .anchored import anchor_constants, pack_orbit_constants
+        k, h, ci = (mx.stop_gradient(v) for v in (k, h, ci))
+        consts = tuple(mx.stop_gradient(c) for c in
+                       (anchor_constants(k, h) if consts is None else consts))
+        orbit = "triecc" if tidal else "ecc"
+        shape = pack_orbit_constants(k, h, ci, consts=consts)
+        if tidal:
+            shape = mx.concatenate([shape, (mx.stop_gradient(cm) / a ** 4)[:, None]],
+                                   axis=1)
+            f = _tidal_g(f)
+        cA = M.contact_offsets_anchored_kernel(A, a, b, k, h, ci, consts=consts)
+        cA = [cA[:, j] for j in range(4)]
+    st = mx.stack([mx.broadcast_to(c, (n,)) for c in (cA[0], cA[3])], axis=1)
+    out = _lg_kink_kernel(law, orbit)(
+        inputs=[a, mx.stop_gradient(shape), r, f, theta, st, n],
+        output_shapes=[(n, _N_EVENTS)], output_dtypes=[mx.float32],
+        grid=(n, 1, 1), threadgroup=(min(n, 64), 1, 1))[0]
+    return mx.stop_gradient(out)
 
 
 # ---------------------------------------------------------------------------

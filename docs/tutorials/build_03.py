@@ -565,8 +565,8 @@ md(r"""
 * **Any size, with one switch for arrays.** Inside $r_p \le (1-f)^{3/2}$
   (0.35 at f = 0.5) the planet crosses the limb at most twice and takes the
   fast closed forms. Beyond it -- a planet larger than its star, or a long
-  one that crosses the limb four times -- it takes a general form, on the
-  MLX graph rather than the GPU kernels. Python numbers, numpy arrays and
+  one that crosses the limb four times -- it takes a general form. Python
+  numbers, numpy arrays and
   `TransitModel` choose for themselves; an `mx.array` passed straight to
   `flux_dev_from_tau` needs `large_occultor=True` for it, and gives **NaN**
   beyond the domain without it. NaN is not -inf: keep chains inside with

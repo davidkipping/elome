@@ -1862,8 +1862,8 @@ def flux_dev_from_tau(tau: mx.array, period, a, b, r, u1=None, u2=None, *,
             error then grows as the size^5 (hybrid4: 6e-4 at r = 7.28).
             For an oblate or tidally locked planet, True builds in the
             general form for an outline beyond r <= (1 - f)^(3/2) (larger
-            than the star, or crossing its limb four times), on the MLX
-            graph; without it such an array value gives NaN. TransitModel
+            than the star, or crossing its limb four times); without it
+            such an array value gives NaN. TransitModel
             and anvil's targets set it themselves.
         f, theta: an oblate planet (``elome.oblate``): projected
             flattening f = 1 - B/A and the sky angle of its long axis from

@@ -99,8 +99,9 @@ table. With the polynomial law, use float64.
   above.
 - **Oblate and tidally locked planets** take a general form beyond
   $r_p \le (1-f)^{3/2}$, where the outline can cross the limb four
-  times or hide the whole star (see {doc}`../oblate/geometry`). It runs
-  on the MLX graph in both precisions, not the GPU kernels. float64
+  times or hide the whole star (see {doc}`../oblate/geometry`). In
+  float32 the GPU kernels carry it, built only for a planet that needs
+  it; such a planet's secondary eclipse runs on the MLX graph. float64
   agrees with an independent quadrature to $10^{-14}$. The float32
   error is the rounding of the planet's float32 sky position, so it
   grows with the size: about $4\times10^{-7}$ at `rp = 1.5`,

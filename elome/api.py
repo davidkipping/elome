@@ -1762,10 +1762,7 @@ class TransitModel:
         # MLX's compile exhausts the kernel's argument buffers and aborts
         # the process. So that one configuration runs uncompiled (the
         # kernels, and every graph on the CPU stream, compile normally).
-        # So does a planet beyond the two-crossing domain in fp32 (self._large,
-        # whose traces this cache holds apart): the kernels have no general
-        # form, and it runs that graph.
-        if self.dtype == mx.float32 and (not use_metal or self._large):
+        if self.dtype == mx.float32 and not use_metal:
             fn = raw
         else:
             whole = mx.compile(raw)

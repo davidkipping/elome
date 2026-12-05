@@ -426,3 +426,152 @@ def test_small_planets_keep_their_form():
     m = el.TransitModel(p, np.linspace(-0.1, 0.1, 51), dtype=mx.float64)
     m.light_curve(p)
     assert m._large is None
+
+
+# ---------------------------------------------------------------------------
+# the fp32 Metal kernels
+# ---------------------------------------------------------------------------
+
+GPU = el.metal.metal_available()
+
+
+def _kflux(tau, b, r, dtype, use_metal=True, **kw):
+    """flux_dev_from_tau, fp32 on the GPU (the kernels unless use_metal is
+    False) or fp64 on the CPU."""
+    from elome.oblate_tau import flux_dev_from_tau_oblate
+    with mx.stream(mx.gpu if dtype == mx.float32 else mx.cpu):
+        T = mx.array(np.asarray(tau, np.float64), dtype=dtype)
+        out = el.flux_dev_from_tau(T, P, A_RS, b, r, limb_dark="hybrid5",
+                                   u=W["hybrid5"], **kw) if use_metal else None
+        if not use_metal:
+            mode = {"none": el.metal._INT_NONE, "contact": el.metal._INT_CONTACT,
+                    "supersample": el.metal._INT_SUPER}[kw.pop("integration", "contact")]
+            tidal = "tidal_q" in kw
+            out = flux_dev_from_tau_oblate(
+                T, P, A_RS, b, r, kw.pop("tidal_q") if tidal else kw.pop("f"),
+                kw.pop("theta", 0.0), "hybrid5", list(W["hybrid5"]),
+                kw.pop("exp_time", 0.0), mode, kw.pop("n_gl", 5),
+                kw.pop("n_sub", 1), k=kw.pop("secosw", None),
+                h=kw.pop("sesinw", None), use_metal=False, tidal=tidal)
+        mx.eval(out)
+    return np.asarray(out, dtype=np.float64)
+
+
+KCASES = [dict(f=0.3, theta=0.4), dict(f=0.5, theta=1.1),
+          dict(tidal_q=0.04, theta=0.2), dict(tidal_q=0.04, theta=0.2, secosw=0.3, sesinw=0.2),
+          dict(f=0.3, theta=0.4, secosw=0.3, sesinw=0.2)]
+KIDS = ["oblate", "four-crossing", "tidal", "tidal-ecc", "oblate-ecc"]
+KRULES = [dict(integration="none"), dict(exp_time=EXP, integration="contact"),
+          dict(exp_time=EXP, integration="supersample", n_sub=7)]
+
+
+@pytest.mark.skipif(not GPU, reason="needs Metal")
+@pytest.mark.parametrize("rule", KRULES, ids=["none", "contact", "super"])
+@pytest.mark.parametrize("case", KCASES, ids=KIDS)
+def test_kernel_matches_fp64(case, rule):
+    r, b = (0.9, 0.3) if case.get("f") == 0.5 else (2.0, 0.4)
+    kw = dict(case, **rule)
+    ref = _kflux(TAU, b, r, mx.float64, **kw)
+    got = _kflux(TAU, b, r, mx.float32, **kw)
+    assert np.abs(ref).max() > 0.01
+    assert np.abs(got - ref).max() < 3e-6
+    # the fp32 graph and the kernels compute the same function
+    graph = _kflux(TAU, b, r, mx.float32, use_metal=False, **dict(kw))
+    assert np.abs(got - graph).max() < 3e-6
+
+
+@pytest.mark.skipif(not GPU, reason="needs Metal")
+@pytest.mark.parametrize("case", KCASES[:3], ids=KIDS[:3])
+def test_kernel_basis_matches_fp64(case):
+    r, b = (0.9, 0.3) if case.get("f") == 0.5 else (2.0, 0.4)
+    out = {}
+    for dt, st in ((mx.float64, mx.cpu), (mx.float32, mx.gpu)):
+        with mx.stream(st):
+            B = el.flux_dev_from_tau(mx.array(TAU, dtype=dt), P, A_RS, b, r,
+                                     limb_dark="hybrid5", ld_basis=True, **case)
+            mx.eval(B)
+        out[dt] = np.asarray(B, dtype=np.float64)
+    scale = np.maximum(1.0, np.abs(out[mx.float64]))
+    assert (np.abs(out[mx.float32] - out[mx.float64]) / scale).max() < 3e-6
+
+
+@pytest.mark.skipif(not GPU, reason="needs Metal")
+@pytest.mark.parametrize("rule", KRULES[:2], ids=["none", "contact"])
+@pytest.mark.parametrize("case", KCASES, ids=KIDS)
+def test_kernel_gradients_match_fp64(case, rule):
+    """d/d(period, a, b, r, shape, theta, weights) of a weighted sum: the
+    kernels' VJP against fp64 autodiff of the graph."""
+    r, b = (0.9, 0.3) if case.get("f") == 0.5 else (2.0, 0.4)
+    shape_key = "f" if "f" in case else "tidal_q"
+    ct = np.random.default_rng(3).normal(size=TAU.size)
+    rest = {k: v for k, v in case.items() if k not in (shape_key, "theta")}
+
+    def grads(dt, st):
+        with mx.stream(st):
+            T, C = mx.array(TAU, dtype=dt), mx.array(ct, dtype=dt)
+
+            def L(v):
+                kw = dict(rest, large_occultor=True, **rule)
+                kw[shape_key] = v[4]
+                return mx.sum(C * el.flux_dev_from_tau(
+                    T, v[0], v[1], v[2], v[3], limb_dark="hybrid5",
+                    u=v[6:], theta=v[5], **kw))
+            v = mx.array([P, A_RS, b, r, case[shape_key], case["theta"]]
+                         + list(W["hybrid5"]), dtype=dt)
+            g = mx.grad(L)(v)
+            mx.eval(g)
+        return np.asarray(g, dtype=np.float64)
+    g64, g32 = grads(mx.float64, mx.cpu), grads(mx.float32, mx.gpu)
+    scale = np.abs(g64).max()
+    assert (np.abs(g32 - g64) / scale).max() < 2e-4, (g32, g64)
+
+
+@pytest.mark.skipif(not GPU, reason="needs Metal")
+def test_small_planets_keep_their_kernel_sources():
+    """The general form is built only into a large planet's kernels: the
+    others' sources hold none of it."""
+    from elome import metal_oblate as MO
+    for orbit in ("circ", "ecc", "tri", "triecc"):
+        small = MO._header("hybrid5", orbit)
+        assert "ob_lg_" not in small and "ob_cols_lg" not in small
+        assert small == MO._header("hybrid5", orbit, False)
+        big = MO._header("hybrid5", orbit, True)
+        assert "ob_cols_bd_lg" in big
+        for vjp, body in ((False, MO._OB_FWD), (True, MO._OB_VJP)):
+            src = MO._src(body, orbit, "hybrid5", False, vjp)
+            assert "ob_cols_lg" not in src and "ob_cols_bd_lg" not in src
+            assert "ob_cols" not in src or "_lg(" not in src
+            big_src = MO._src(body, orbit, "hybrid5", False, vjp, True)
+            assert "ne < 4" in big_src and "ne < 4" not in src
+
+
+@pytest.mark.skipif(not GPU, reason="needs Metal")
+@pytest.mark.parametrize("kind", ["oblate", "tidal"])
+def test_transit_model_fp32_takes_the_kernels(kind, monkeypatch):
+    p = _params(kind)
+    t = np.linspace(-0.25, 0.25, 301)
+    from elome import metal_oblate as MO
+    calls = []
+    orig = MO.flux_dev_from_tau_oblate_kernel
+
+    def spy(*a, **k):
+        calls.append(k.get("large"))
+        return orig(*a, **k)
+    monkeypatch.setattr(MO, "flux_dev_from_tau_oblate_kernel", spy)
+    lc32 = el.TransitModel(p, t, dtype=mx.float32).light_curve(p)
+    lc64 = el.TransitModel(p, t, dtype=mx.float64).light_curve(p)
+    assert calls and all(calls)
+    assert np.abs(lc32 - lc64).max() < 3e-6
+
+
+@pytest.mark.skipif(not GPU, reason="needs Metal")
+@pytest.mark.parametrize("r,f,theta,b", KINK_CASES)
+def test_kink_kernel_matches_the_graph(r, f, theta, b):
+    from elome import metal_oblate as MO
+    with mx.stream(mx.gpu):
+        v = [mx.array([x], dtype=mx.float32) for x in (A_RS, b, r, f, theta)]
+        got = np.array(MO.large_kinks_kernel(*v))[0]
+    ref = _ref_kinks(r, f, theta, b)
+    got = got[np.isfinite(got)]
+    assert len(got) == len(ref)
+    assert np.abs(got - ref).max() < 3e-5
