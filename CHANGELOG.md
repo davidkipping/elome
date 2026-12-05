@@ -3,7 +3,7 @@
 All notable changes to Elómë. Versioning: semantic-ish (MAJOR.MINOR.PATCH);
 every release is tagged `vX.Y.Z` in git.
 
-## [Unreleased]
+## [0.26.0] — 2026-12-05
 
 ### Added
 - **Oblate and tidally locked planets of any size.** An outline beyond
@@ -23,12 +23,11 @@ every release is tagged `vX.Y.Z` in git.
   crossings changes.
 - The float32 GPU kernels carry the general form, for transits and
   secondary eclipses, built only into the kernels of a planet that needs
-  it, with a kernel of its own for the contact rule's kinks. Host values
-  and `TransitModel`
-  choose for themselves; an MLX array passed to `flux_dev_from_tau`
-  takes the general form with `large_occultor=True` and gives NaN beyond
-  the domain without it. A planet inside the domain runs exactly as
-  before.
+  it, with a kernel of its own for the contact rule's kinks.
+- Host values and `TransitModel` choose the form for themselves; an MLX
+  array passed to `flux_dev_from_tau` takes the general form with
+  `large_occultor=True` and gives NaN beyond the domain without it. A
+  planet inside the domain runs exactly as before.
 
 ## [0.25.2] — 2026-11-29
 
