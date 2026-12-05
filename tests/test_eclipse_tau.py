@@ -224,8 +224,9 @@ def test_errors():
                              spot_time=TAU, prot=10.0, limb_dark="hybrid2", **kw)
     with pytest.raises(ValueError, match="ld_basis"):
         el.flux_dev_from_tau(TAU, PER, A, 0.3, R, ld_basis=True, **kw)
-    with pytest.raises(ValueError, match="r_eff"):
-        el.flux_dev_from_tau(TAU, PER, A, 0.3, 0.6, f=0.5, **kw)
+    # beyond r_eff <= (1 - f)^(3/2): the general form (test_large_outline)
+    assert np.isfinite(np.asarray(el.flux_dev_from_tau(TAU, PER, A, 0.3, 0.6, f=0.5,
+                                                       **kw))).all()
     # exp_time = 0 makes the default contact rule instantaneous: allowed
     el.flux_dev_from_tau(TAU, PER, A, 0.3, R, integration="contact", **kw)
 

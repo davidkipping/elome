@@ -562,11 +562,16 @@ md(r"""
   and hybrid5 are the ones to use when hunting oblateness: a crude law
   (quadratic-class) can *fake* a confident oblateness signal on a
   spherical planet.
-* **The domain** is $r_p \le (1-f)^{3/2}$ (0.35 at f = 0.5): there the planet
-  crosses the limb at most twice. Outside it a Python number or a numpy
-  array **raises**, and an `mx.array` gives **NaN**. Neither is -inf: keep
-  chains inside with the prior, or map a non-finite log-likelihood to -inf
-  in your sampler's wrapper.
+* **Any size, with one switch for arrays.** Inside $r_p \le (1-f)^{3/2}$
+  (0.35 at f = 0.5) the planet crosses the limb at most twice and takes the
+  fast closed forms. Beyond it -- a planet larger than its star, or a long
+  one that crosses the limb four times -- it takes a general form, on the
+  MLX graph rather than the GPU kernels. Python numbers, numpy arrays and
+  `TransitModel` choose for themselves; an `mx.array` passed straight to
+  `flux_dev_from_tau` needs `large_occultor=True` for it, and gives **NaN**
+  beyond the domain without it. NaN is not -inf: keep chains inside with
+  the prior, or map a non-finite log-likelihood to -inf in your sampler's
+  wrapper.
 * **`theta` has period 180 deg.** Sample it on [0, 180) and wrap. On a
   **central** transit there is a second symmetry: reflecting across the
   chord maps `theta` to `180 - theta`, and at b = 0 the two light curves are
@@ -580,7 +585,7 @@ md(r"""
 """)
 
 code("""
-for bad in (dict(limb_dark="quadratic", u=[0.4, 0.25]), dict(rp=0.6, f=0.5)):
+for bad in (dict(limb_dark="quadratic", u=[0.4, 0.25]), dict(f=1.0)):
     q = copy.copy(po)
     for k, v in bad.items():
         setattr(q, k, v)

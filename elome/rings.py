@@ -58,8 +58,9 @@ import numpy as np
 
 from .dtypes import fp64_on_cpu
 from .hybrid import _combine, combine_cols, get_law
-from .oblate import (_C, _F_SW, _N_MAX, _alpha, _coeffs, _cwhere, _even_arc, _even_arc_gl,
-                     _limb_candidates, _mod2pi, _pole_arc, _q_coeffs, _roots,
+from .oblate import (_C, _F_SW, _N_MAX, _SAMPLES, _coeffs, _cwhere, _decisive,
+                     _even_arc, _even_arc_gl, _h, _limb_candidates, _mod2pi,
+                     _outline_arcs as _arcs, _pole_arc, _q_coeffs, _roots,
                      _to_dtype, axes)
 from .trig import sincos
 
@@ -241,63 +242,9 @@ def _inside(num, den, cross, cos2, sin2, tie, tol):
                     mx.where(cross, num * cos2 < den * sin2, num < den))
 
 
-def _arcs(bps, valid):
-    """Sub-arcs of one closed curve between its valid breakpoints (lists),
-    as (lo, hi, ok) lists of fixed length len(bps): sorted, the last
-    wrapping round; no breakpoint at all is one whole turn."""
-    key = mx.sort(mx.stack([mx.where(v, b, mx.inf) for b, v in zip(bps, valid)], -1), axis=-1)
-    n = sum(v.astype(mx.int32) for v in valid)
-    K = len(bps)
-    first = mx.where(n > 0, key[..., 0], 0.0)
-    los, his, oks = [], [], []
-    for i in range(K):
-        lo = key[..., i]
-        nxt = key[..., i + 1] if i + 1 < K else first
-        hi = mx.where(i + 1 < n, nxt, first + _TWO_PI)
-        ok = (i < n) | ((n == 0) & (i == 0))
-        lo = mx.where((n == 0) & (i == 0), 0.0, lo)
-        hi = mx.where((n == 0) & (i == 0), _TWO_PI, hi)
-        los.append(mx.where(ok, lo, 0.0))
-        his.append(mx.where(ok, hi, 0.0))
-        oks.append(ok)
-    return los, his, oks
-
-
 # --------------------------------------------------------------------------
 # the columns
 # --------------------------------------------------------------------------
-
-def _h(n_or_p, s, even):
-    """The potential h(s) of one generator column: h_n(s) for mu^{2n}, or
-    1/(2p(p - s)) for a pole at level p."""
-    if even:
-        al = _alpha(_N_MAX)[n_or_p]
-        acc = 0.0 * s
-        for k in range(len(al) - 1, -1, -1):
-            acc = acc * s + float(al[k])
-        return acc
-    p = n_or_p
-    return 1.0 / (2.0 * p * (p - s))
-
-
-# a membership the arcs' corners do not decide (an outline against the
-# star, the limb against an outline) is read at three points of each arc (a
-# quarter, half and three quarters along), each test taking the reading
-# farthest from its boundary: an arc has no corner with the curve it is
-# tested against, so every interior point gives the same answer -- except
-# one where the curve merely touches it (a tangency), which a single
-# midpoint can land on: an outline with no corners is one arc, 0 to 2 pi,
-# read at pi
-_SAMPLES = (0.5, 0.25, 0.75)
-
-
-def _decisive(ms):
-    """The margin of largest magnitude among the samples' margins."""
-    best = ms[0]
-    for m in ms[1:]:
-        best = mx.where(mx.abs(m) > mx.abs(best), m, best)
-    return best
-
 
 def _weight(flags, T):
     """Blocked fraction for membership flags [planet, edge_0, ..., edge_n]

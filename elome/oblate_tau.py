@@ -96,7 +96,8 @@ import numpy as np
 from . import metal as M
 from .dtypes import fp64_on_cpu
 from .hybrid import HybridLaw, combine_cols, get_law
-from .oblate import _check_domain, principal_frame, shape_cols_oblate
+from .oblate import (_F_SW, _check_domain, _large_outline, _limb_candidates, axes,
+                     principal_frame, shape_cols_oblate)
 from .trig import sincos
 
 __all__ = ["sky_circular", "sky_anchored", "tidal_outline",
@@ -112,6 +113,16 @@ _FAR = 4.0               # far-side stand-in, |(X, Y)| > 1 + A for A < 1
 _T2_MIN = 1e-30          # the floor on a locked outline's squared anisotropy
 _TIDAL_G_RANGE = (-0.09, 0.6)   # q (1 + 3 q)(1 - q) on its monotonic branch
 _TIDAL_OFFSET_MAX = 0.1         # the offset over the periastron distance
+# an outline beyond the two-crossing domain (shape_cols_oblate's general
+# form): the contact rule splits at its kinks, where its limb-crossing
+# count changes, sampled and refined as a ring's are (rings_tau)
+_N_SAMPLE = 48                  # count samples per window
+_N_EVENTS = 8                   # kinks kept
+_N_SECT = 32                    # sections per refinement round
+# rounds: a bracket of window / _N_SAMPLE to ~1e-11 (fp64), ~1e-7 (fp32)
+# of its width, far inside a quadrature node's spacing
+_N_ROUNDS = {mx.float64: 6, mx.float32: 4}
+_K_SPLIT = 4                    # split points per exposure
 
 
 def _q_of_g(g, n=8):
@@ -529,7 +540,98 @@ def _contact_offsets_oblate(a, b, r, f, theta, k=None, h=None, ci=None,
     return tuple(mx.stop_gradient(c) for c in (c1, c2, c3, c4))
 
 
-def _tidal_domain(xp, rv, q, a=None, ci=None, e=None, mu=None, tol=1e-12):
+# --------------------------------------------------------------------------
+# kinks: an outline beyond the two-crossing domain
+# --------------------------------------------------------------------------
+#
+# A planet larger than the star, or one long enough to cross its limb four
+# times, has kinks the four contacts above do not name: the star becoming
+# wholly covered, and two crossings becoming four. Each is a change in the
+# outline's number of limb crossings, so the contact rule splits there:
+# the count is sampled at _N_SAMPLE phases across the window in which the
+# outline's circumscribed circle can touch the star, and every change is
+# refined to a phase (at most _N_EVENTS), as a ring's outlines are
+# (rings_tau). Two changes closer than the sampling step that cancel are
+# missed -- a brief 2 -> 4 -> 2 episode, whose effect on an exposure
+# average is correspondingly small.
+
+def _count(phi, a, b, ecc, r, f, cth, sth, dt, tidal=None):
+    """Limb crossings of the planet's outline at orbital phase phi (0 on
+    the far side); ``tidal`` as _q_and_slope's."""
+    if tidal is None:
+        X, Y, _, _, front = _sky(phi, a, b, ecc)
+    else:
+        X, Y, _, _, front, r, f, th = _tidal_instant(phi, a, b, ecc, *tidal)
+        sth, cth = sincos(th)
+    x0, y0 = X * cth + Y * sth, -X * sth + Y * cth
+    A, B = axes(r, mx.maximum(f, _F_SW[dt]))
+    _, valid = _limb_candidates(x0, y0, A + 0.0 * x0, B + 0.0 * x0, dt)
+    n = sum(v.astype(mx.int32) for v in valid)
+    return mx.where(front, n, 0)
+
+
+def _large_kinks(a, b, r, f, theta, k=None, h=None, ci=None, consts=None,
+                 tidal=False, cm=None):
+    """The contact rule's split points for an outline beyond the
+    two-crossing domain: (n, _N_EVENTS) phases, sorted, +inf in unused
+    slots, detached. Canonical (n,) inputs as _contact_offsets_oblate's."""
+    from .exposure import contact_offsets, contact_offsets_anchored
+    sg = mx.stop_gradient
+    a, b, r, f, theta = (sg(v)[:, None] for v in (a, b, r, f, theta))
+    dt = a.dtype
+    if tidal:
+        A = _tidal_bound(r, f, None if k is None else sg(k * k + h * h)[:, None])
+    else:
+        A = r / mx.sqrt(1.0 - f)
+    if k is None:
+        ecc = None
+        cA = contact_offsets(A, a, b)
+    else:
+        from .anchored import anchor_constants
+        k, h, ci = (sg(v)[:, None] for v in (k, h, ci))
+        consts = tuple(sg(c) if c.ndim == 2 else sg(c)[:, None] for c in
+                       (anchor_constants(k, h) if consts is None else consts))
+        ecc = (ci, consts)
+        cA = contact_offsets_anchored(A, a, b, k, h, ci, consts=consts)
+    tid = ((r, f, theta, sg(cm)[:, None],
+            *_tidal_pre(b / a if k is None else ci, theta)) if tidal else None)
+    sth, cth = sincos(theta)
+    lo, hi = cA[0], cA[3]
+    pad = 0.02 * (hi - lo) + 1e-9
+    lo, hi = lo - pad, hi + pad
+    S = _N_SAMPLE
+    ph = lo + (hi - lo) * mx.array(np.linspace(0.0, 1.0, S), dtype=dt)     # (n, S)
+    cnt = _count(ph, a, b, ecc, r, f, cth, sth, dt, tid)
+    change = cnt[:, 1:] != cnt[:, :-1]
+    key = mx.sort(mx.where(change, mx.arange(S - 1), S), axis=-1)[:, :_N_EVENTS]
+    ok = key < S
+    j = mx.minimum(key, S - 2)
+    plo = mx.take_along_axis(ph[:, :-1], j, axis=-1)
+    phi = mx.take_along_axis(ph[:, 1:], j, axis=-1)
+    clo = mx.take_along_axis(cnt[:, :-1], j, axis=-1)
+    # each bracket refined by _N_SECT-way sections, one count over all of
+    # them per round, to the first change (bisection's answer) -- a few
+    # rounds of one wide evaluation where bisection takes ~40 narrow ones
+
+    def ex(v):
+        return v[..., None]
+    a3, b3, r3, f3, c3, s3 = (ex(v) for v in (a, b, r, f, cth, sth))
+    ecc3 = None if ecc is None else (ex(ecc[0]), tuple(ex(c) for c in ecc[1]))
+    tid3 = None if tid is None else tuple(ex(v) for v in tid)
+    M = _N_SECT
+    u = mx.array(np.linspace(0.0, 1.0, M + 1)[1:-1], dtype=dt)
+    for _ in range(_N_ROUNDS[dt]):
+        pts = ex(plo) + ex(phi - plo) * u                         # (n, E, M - 1)
+        same = _count(pts, a3, b3, ecc3, r3, f3, c3, s3, dt, tid3) == ex(clo)
+        lead = mx.sum(mx.cumprod(same.astype(mx.int32), axis=-1), axis=-1)
+        g = mx.concatenate([ex(plo), pts, ex(phi)], axis=-1)       # (n, E, M + 1)
+        plo = mx.take_along_axis(g, ex(lead), axis=-1)[..., 0]
+        phi = mx.take_along_axis(g, ex(lead + 1), axis=-1)[..., 0]
+    return sg(mx.where(ok, 0.5 * (plo + phi), mx.inf))
+
+
+def _tidal_domain(xp, rv, q, a=None, ci=None, e=None, mu=None, tol=1e-12,
+                  large=False):
     """The locked planet's domain, as (ok, message) pairs; xp is numpy or
     mlx.core, and the optional arguments add their own conditions:
 
@@ -541,7 +643,8 @@ def _tidal_domain(xp, rv, q, a=None, ci=None, e=None, mu=None, tol=1e-12):
       _TIDAL_G_RANGE;
     * the ellipsoid's long axis squared within its short axis, at
       periastron: the oblate domain A^2 / B <= 1 at every phase (tol: the
-      rounding allowed, the data's);
+      rounding allowed, the data's) -- unless ``large``: the four-crossing
+      form of the columns, for a planet beyond it (_large_tidal);
     * ci, cos i, below 1: b within the orbit;
     * with mu and a, the offset below _TIDAL_OFFSET_MAX of the periastron
       distance."""
@@ -566,12 +669,13 @@ def _tidal_domain(xp, rv, q, a=None, ci=None, e=None, mu=None, tol=1e-12):
                     "the shape at periastron is out of range: q (1 + 3 q)"
                     f"(1 - q) / (1 - e)^3 must be in ({lo}, {hi})"))
         qs = _q_of_g(xp.clip(gp, lo, hi))
-    u, v = 1.0 + 3.0 * qs, 1.0 - qs
-    r2 = rv * (u * v) ** (-1.0 / 3.0)
-    out.append((r2 * xp.maximum(u, v) ** 2 <= xp.minimum(u, v) * (1.0 + tol),
-                "the ellipsoid's long axis squared exceeds its short axis: "
-                "the planet could cross the stellar limb more than twice, "
-                "outside the oblate path's domain"))
+    r2 = rv * ((1.0 + 3.0 * qs) * (1.0 - qs)) ** (-1.0 / 3.0)
+    if not large:
+        out.append((_tidal_two_crossing(xp, rv, qs, tol),
+                    "the ellipsoid's long axis squared exceeds its short "
+                    "axis: the planet could cross the stellar limb more "
+                    "than twice, and its light curve has kinks that four "
+                    "contacts do not name"))
     if ci is not None:
         out.append((xp.abs(ci) < 1.0,
                     "the impact parameter is outside the orbit: cos i >= 1"))
@@ -587,7 +691,38 @@ def _tidal_domain(xp, rv, q, a=None, ci=None, e=None, mu=None, tol=1e-12):
     return out
 
 
-def _check_tidal_domain(rv, q, a=None, ci=None, e=None, mass_ratio=None):
+def _tidal_two_crossing(xp, rv, qs, tol=1e-12):
+    """Whether a locked planet of volumetric radius rv and (periastron)
+    shape qs stays in the two-crossing domain at every phase: its long axis
+    squared within its short axis, A^2 / B <= 1 for every outline."""
+    u, v = 1.0 + 3.0 * qs, 1.0 - qs
+    r2 = rv * (u * v) ** (-1.0 / 3.0)
+    return r2 * xp.maximum(u, v) ** 2 <= xp.minimum(u, v) * (1.0 + tol)
+
+
+def _large_tidal(rv, q, e=None, large_occultor=None):
+    """oblate._large_outline for a locked planet: may an outline leave the
+    two-crossing domain at some phase (_tidal_two_crossing, at periastron
+    on an eccentric orbit)? Host values decide; arrays as there."""
+    if any(isinstance(v, mx.array) for v in (rv, q, e)):
+        if large_occultor is not None:
+            return bool(large_occultor)
+        from .hybrid import _LARGE
+        return _LARGE.get() is True
+    rv, q = np.asarray(rv, dtype=np.float64), np.asarray(q, dtype=np.float64)
+    qs = np.clip(q, -0.3, 0.99)
+    if e is not None:
+        lo, hi = _TIDAL_G_RANGE
+        qlo, qhi = _TIDAL_Q_RANGE
+        ome = 1.0 - np.clip(np.asarray(e, dtype=np.float64), 0.0, 0.999)
+        qc = np.clip(q, qlo, qhi)
+        qs = _q_of_g(np.clip(qc * (1.0 + 3.0 * qc) * (1.0 - qc) / ome ** 3, lo, hi))
+    with np.errstate(all="ignore"):
+        return bool(not np.all(_tidal_two_crossing(np, rv, qs)))
+
+
+def _check_tidal_domain(rv, q, a=None, ci=None, e=None, mass_ratio=None,
+                        large=False):
     """``_tidal_domain`` for host values, raising; with an mx.array among
     them the graph checks instead (_in_tidal_domain: NaN outside), as
     _check_domain's."""
@@ -597,13 +732,13 @@ def _check_tidal_domain(rv, q, a=None, ci=None, e=None, mass_ratio=None):
     vals = {k: None if v is None else np.asarray(v, dtype=np.float64)
             for k, v in vals.items()}
     with np.errstate(all="ignore"):
-        for ok, msg in _tidal_domain(np, **vals):
+        for ok, msg in _tidal_domain(np, **vals, large=large):
             if not np.all(ok):
                 raise ValueError(msg)
 
 
 def _check_tidal_orbit(a, b, rv, q, k=None, h=None, ew=False, ci=None,
-                       mass_ratio=None):
+                       mass_ratio=None, large=False):
     """_check_tidal_domain from the sampler API's (a, b, k, h): cos i as
     metal._ecc_shape's. True if it checked: host values need no mask, whose
     rounding, in the data's precision, could refuse what passed here."""
@@ -623,15 +758,15 @@ def _check_tidal_orbit(a, b, rv, q, k=None, h=None, ew=False, ci=None,
             if ci is None:
                 ci = b * (1.0 + esw) / (a * np.maximum(1.0 - e * e,
                                                        1.0 - M._E_MAX ** 2))
-    _check_tidal_domain(rv, q, a, ci, e, mass_ratio)
+    _check_tidal_domain(rv, q, a, ci, e, mass_ratio, large)
     return True
 
 
-def _in_tidal_domain(rv, q, e=None, a=None, ci=None, mu=None):
+def _in_tidal_domain(rv, q, e=None, a=None, ci=None, mu=None, large=False):
     """``_tidal_domain`` as one mask, for array arguments."""
     tol = 1e-12 if rv.dtype == mx.float64 else 1e-6
     ok = None
-    for m, _ in _tidal_domain(mx, rv, q, a, ci, e, mu, tol):
+    for m, _ in _tidal_domain(mx, rv, q, a, ci, e, mu, tol, large):
         ok = m if ok is None else ok & m
     return ok
 
@@ -639,6 +774,39 @@ def _in_tidal_domain(rv, q, e=None, a=None, ci=None, mu=None):
 # --------------------------------------------------------------------------
 # the graph
 # --------------------------------------------------------------------------
+
+def _exposure_nodes_kinks(t, period, exp_time, kinks, n_gl, dtype):
+    """Nodes and weights over each exposure window [t - e/2, t + e/2],
+    split at the kinks inside it (the earliest _K_SPLIT; more in one
+    exposure would need kinks closer than exp_time / 5). t:
+    (n, ...) times since mid-transit; kinks: (n, E) phase offsets. Returns
+    (times, weights) with a trailing axis of (_K_SPLIT + 1) * n_gl,
+    weights summing to 1."""
+    from .exposure import gauss_legendre
+    xg, wg = gauss_legendre(n_gl)
+    xg, wg = mx.array(xg, dtype=dtype), mx.array(wg, dtype=dtype)
+    half = 0.5 * exp_time
+    t1, t2 = t - half, t + half
+    tc = mx.round(t / period) * period                    # the epoch's centre
+    extra = (1,) * (t.ndim - 1)
+    kn = mx.reshape(kinks, (kinks.shape[0],) + extra + (kinks.shape[-1],))
+    per = mx.reshape(period, (-1,) + extra + (1,)) if period.ndim else period
+    te = tc[..., None] + kn * (per / _TWO_PI)
+    inside = (te > t1[..., None]) & (te < t2[..., None])
+    key = mx.sort(mx.where(inside, te, mx.inf), axis=-1)[..., :_K_SPLIT]
+    edges = [t1] + [mx.where(mx.isinf(key[..., j]), t2, key[..., j]) for j in range(_K_SPLIT)] + [t2]
+    for i in range(1, len(edges)):
+        edges[i] = mx.maximum(edges[i], edges[i - 1])
+    times, weights = [], []
+    for i in range(len(edges) - 1):
+        lo, hi = edges[i], edges[i + 1]
+        mid, hw = 0.5 * (lo + hi), 0.5 * (hi - lo)
+        times.append(mid[..., None] + hw[..., None] * xg)
+        weights.append(hw[..., None] * wg / exp_time)
+    W = mx.concatenate(weights, axis=-1)
+    W = W / mx.sum(W, axis=-1, keepdims=True)
+    return mx.concatenate(times, axis=-1), W
+
 
 def _orbit_consts(a, b, k, h, ew=False):
     """(cos i, anchored constants) of the transit-anchored orbit, from b
@@ -667,13 +835,16 @@ def _contact_kh(k, h, ew):
 
 def _tau_graph(tau, period, a, b, r, f, theta, w2d, exp_time, mode, n_gl,
                n_sub, law, basis=False, k=None, h=None, ew=False,
-               contacts=None, tidal=False, cm=None):
+               contacts=None, tidal=False, cm=None, large=False):
     """The oblate counterpart of ``metal_hybrid._tau_graph``: the same
     exposure rules, contacts detached and the period detached in the node
     map exactly as there. ``contacts``: the contact rule's (n, 4)
     (_graph_contacts), computed here if not given. ``tidal``: (r, f, theta)
     hold (rv, q, tw), each node having its own outline; cm is the offset's
-    coefficient, read on an eccentric orbit ((a, b) hold a circular one's)."""
+    coefficient, read on an eccentric orbit ((a, b) hold a circular one's).
+    ``large``: the outline may leave the two-crossing domain -- the columns'
+    general form, a far-side point clear of it, and ``contacts`` the
+    (n, _N_EVENTS) kinks (_graph_kinks) in place of the four contacts."""
     from .exposure import exposure_nodes
     law = get_law(law)
     ecc = k is not None
@@ -700,10 +871,14 @@ def _tau_graph(tau, period, a, b, r, f, theta, w2d, exp_time, mode, n_gl,
                 phi, av, bv, eo, rv, fv, thv, cm_col(nk))
         else:
             X, Y, _, _, front = _sky(phi, av, bv, eo)
-        X = mx.where(front, X, _FAR)
+        far = (2.0 + 2.0 * mx.stop_gradient(rv / mx.sqrt(1.0 - fv)) if large
+               else _FAR)
+        X = mx.where(front, X, far)
         Y = mx.where(front, Y, 0.0)
         sth, cth = sincos(thv)
         x0, y0 = X * cth + Y * sth, -X * sth + Y * cth
+        if large:
+            return shape_cols_oblate(x0, y0, rv, fv, law, large_occultor=True)
         return shape_cols_oblate(x0, y0, rv, fv, law)
 
     if mode == M._INT_NONE or exp_time == 0.0:
@@ -717,10 +892,15 @@ def _tau_graph(tau, period, a, b, r, f, theta, w2d, exp_time, mode, n_gl,
     else:
         per1 = col(1)[0]
         if contacts is None:
-            contacts = _graph_contacts(a, b, r, f, theta, k, h, ew, tidal, cm)
-        cs = tuple(contacts[:, j:j + 1] for j in range(4))
-        T, W = exposure_nodes(tau, tau * 0.0, mx.stop_gradient(per1),
-                              exp_time, cs, int(n_gl), dtype=tau.dtype)
+            contacts = (_graph_kinks if large else _graph_contacts)(
+                a, b, r, f, theta, k, h, ew, tidal, cm)
+        if large:
+            T, W = _exposure_nodes_kinks(tau, mx.stop_gradient(per1), exp_time,
+                                         contacts, int(n_gl), tau.dtype)
+        else:
+            cs = tuple(contacts[:, j:j + 1] for j in range(4))
+            T, W = exposure_nodes(tau, tau * 0.0, mx.stop_gradient(per1),
+                                  exp_time, cs, int(n_gl), dtype=tau.dtype)
         Bc = mx.sum(inst(T, 2) * W[..., None], axis=-2)
     if basis:
         return Bc
@@ -741,9 +921,24 @@ def _graph_contacts(a, b, r, f, theta, k=None, h=None, ew=False,
     return mx.stack([mx.reshape(c, (-1,)) for c in cs], axis=1)
 
 
+def _graph_kinks(a, b, r, f, theta, k=None, h=None, ew=False, tidal=False,
+                 cm=None):
+    """_graph_contacts for an outline beyond the two-crossing domain: the
+    (n, _N_EVENTS) kinks (_large_kinks), detached."""
+    if k is None:
+        return _large_kinks(a, b, r, f, theta, tidal=tidal, cm=cm)
+    ci, consts = _orbit_consts(a, b, k, h, ew)
+    kc, hc = _contact_kh(k, h, ew)
+    return _large_kinks(a, b, r, f, theta, kc, hc, ci, consts=consts,
+                        tidal=tidal, cm=cm)
+
+
 # Evaluation points (sets x times x exposure nodes) per block of the fp64
 # graph (_in_blocks): ~1-3 KB of intermediates each, so ~0.3-0.8 GB.
 _OBLATE_BLOCK = 1 << 18
+# The general form beyond the two-crossing domain holds ~7 KB per point
+# (its four arcs and four limb arcs), so a quarter of that: ~0.4 GB.
+_LARGE_BLOCK = 1 << 16
 
 
 def _nodes_per_time(exp_time, mode, n_gl, n_sub):
@@ -760,7 +955,7 @@ _block_fns: dict = {}
 
 
 def _block_fn(exp_time, mode, n_gl, n_sub, law, basis, ew, present,
-              compiled, tidal=False):
+              compiled, tidal=False, large=False):
     """``run(tt, rows)`` for _in_blocks: _tau_graph on one block's rows
     (``present``: which of them are arrays). ``compiled``: under
     mx.compile, cached per configuration -- every block has one shape, so
@@ -771,11 +966,11 @@ def _block_fn(exp_time, mode, n_gl, n_sub, law, basis, ew, present,
         *p6, w, kk, hh, c, cm = [next(it) if p else None for p in present]
         return _tau_graph(tt, *p6, w, exp_time, mode, n_gl, n_sub, law,
                           basis=basis, k=kk, h=hh, ew=ew, contacts=c,
-                          tidal=tidal, cm=cm)
+                          tidal=tidal, cm=cm, large=large)
     fn = raw
     if compiled:
         key = (float(exp_time), int(mode), int(n_gl), int(n_sub), law,
-               bool(basis), bool(ew), present, bool(tidal))
+               bool(basis), bool(ew), present, bool(tidal), bool(large))
         fn = _block_fns.get(key)
         if fn is None:
             fn = _block_fns[key] = mx.compile(raw)
@@ -848,7 +1043,7 @@ def flux_dev_from_tau_oblate(tau, period, a, b, r, f, theta, law, u,
                              exp_time, mode, n_gl, n_sub, basis=False,
                              k=None, h=None, ew=False, use_metal=True,
                              compile_blocks=False, tidal=False,
-                             mass_ratio=None):
+                             mass_ratio=None, large_occultor=None):
     """``metal.flux_dev_from_tau`` with ``f=`` (that function validates the
     keywords and delegates here). fp32 data on the GPU stream takes the
     oblate Metal kernels (``metal_oblate``) unless ``use_metal`` is False;
@@ -858,16 +1053,29 @@ def flux_dev_from_tau_oblate(tau, period, a, b, r, f, theta, law, u,
     route for a call too large to compile whole. ``ew``: (k, h) hold (e, w
     [rad]) -- TransitModel's array-ecc route (_orbit_consts). ``tidal``:
     (r, f, theta) hold (rv, q, tw), a tidally locked planet, with its
-    ``mass_ratio`` (None: no offset)."""
+    ``mass_ratio`` (None: no offset). ``large_occultor``: whether the
+    outline may leave the two-crossing domain (oblate._large_outline,
+    _large_tidal), for array values; host values decide for themselves.
+    Such a planet runs the graph, whose general form the Metal kernels do
+    not have."""
     from .metal_hybrid import _canon_w
     law = get_law(law)
     if tau.ndim not in (1, 2):
         raise ValueError(f"tau must be (m,) or (n, m); got {tau.shape}")
     checked = False
     if tidal:
-        checked = _check_tidal_orbit(a, b, r, f, k, h, ew, mass_ratio=mass_ratio)
+        e_host = None
+        if k is not None and not any(isinstance(v, mx.array) for v in (k, h)):
+            kk, hh = np.asarray(k, np.float64), np.asarray(h, np.float64)
+            e_host = kk if ew else kk * kk + hh * hh
+        elif k is not None:
+            e_host = mx.array(0.0)          # an array: the declaration decides
+        large = _large_tidal(r, f, e_host, large_occultor)
+        checked = _check_tidal_orbit(a, b, r, f, k, h, ew, mass_ratio=mass_ratio,
+                                     large=large)
     else:
-        _check_domain(r, f)
+        large = _large_outline(r, f, large_occultor)
+        _check_domain(0.0 if large else r, f)
     squeeze = tau.ndim == 1
     tau2d = tau[None, :] if squeeze else tau
     ecc = k is not None
@@ -895,13 +1103,13 @@ def flux_dev_from_tau_oblate(tau, period, a, b, r, f, theta, law, u,
             e_d, ci_d = None, pc[2] / pc[1]
         dom = (mx.ones((n,), dtype=mx.bool_) if checked else
                mx.stop_gradient(_in_tidal_domain(pc[3], pc[4], e_d, pc[1],
-                                                 ci_d, mu)))
+                                                 ci_d, mu, large)))
         if not ecc:
             pc[1], pc[2] = _tidal_offset(pc[1], pc[2], pc[3], pc[4], cm)
     w2d = (None if basis else
            _canon_w(u, n, law.n_w, tau2d.dtype, law.name))
-    if (use_metal and tau2d.dtype == mx.float32 and M._gpu_stream_active()
-            and M.metal_available()):
+    if (use_metal and not large and tau2d.dtype == mx.float32
+            and M._gpu_stream_active() and M.metal_available()):
         from .metal_oblate import flux_dev_from_tau_oblate_kernel
         from .oblate import _in_domain
         out = flux_dev_from_tau_oblate_kernel(
@@ -913,16 +1121,16 @@ def flux_dev_from_tau_oblate(tau, period, a, b, r, f, theta, law, u,
         # the contact rule's contacts depend on the parameters alone: once
         # per set, not per block
         contact = mode not in (M._INT_NONE, M._INT_SUPER) and exp_time != 0.0
-        cs = (_graph_contacts(*pc[1:6], kh[0], kh[1], ew, tidal, cm) if contact
-              else None)
+        cs = ((_graph_kinks if large else _graph_contacts)(
+            *pc[1:6], kh[0], kh[1], ew, tidal, cm) if contact else None)
 
         rows = [*pc[:6], w2d, *kh, cs, cm]
         run = _block_fn(exp_time, mode, n_gl, n_sub, law, basis, ew,
                         tuple(x is not None for x in rows), compile_blocks,
-                        tidal)
+                        tidal, large)
         out = _in_blocks(run, tau2d, rows,
                          _nodes_per_time(exp_time, mode, n_gl, n_sub),
-                         _OBLATE_BLOCK)
+                         _LARGE_BLOCK if large else _OBLATE_BLOCK)
         if tidal:
             ok = dom[:, None]
             out = mx.where(ok[..., None] if basis else ok, out, mx.nan)
@@ -937,7 +1145,8 @@ def flux_dev_from_tau_oblate(tau, period, a, b, r, f, theta, law, u,
 _AREA = HybridLaw("area", (), ())
 
 
-def _eclipse_graph(tau, period, a, b, r, f, theta, k=None, h=None, ew=False):
+def _eclipse_graph(tau, period, a, b, r, f, theta, k=None, h=None, ew=False,
+                   large=False):
     """The visible fraction of a uniform oblate planet's disc, minus 1, on
     (n, m) tau and (n,) parameters. The planet is behind the star, so the
     near side of the orbit takes the far-side stand-in and the far side is
@@ -945,7 +1154,8 @@ def _eclipse_graph(tau, period, a, b, r, f, theta, k=None, h=None, ew=False):
     disc, so the fraction is 1 + E0 / (pi r^2) (r is the area-equivalent
     radius), the spherical path's rule; r = 0 is a point planet, always
     visible. theta is the sky angle at transit: the outline's projection
-    is the same all along the orbit."""
+    is the same all along the orbit. ``large``: the outline may leave the
+    two-crossing domain (shape_cols_oblate's general form)."""
     per, av, bv, rv, fv, thv = (mx.reshape(p, (-1, 1))
                                 for p in (period, a, b, r, f, theta))
     eo = None
@@ -953,11 +1163,15 @@ def _eclipse_graph(tau, period, a, b, r, f, theta, k=None, h=None, ew=False):
         eo = _orbit_consts(av, bv, mx.reshape(k, (-1, 1)),
                            mx.reshape(h, (-1, 1)), ew)
     X, Y, _, _, front = _sky((_TWO_PI / per) * tau, av, bv, eo)
-    X = mx.where(front, _FAR, X)
+    far = 2.0 + 2.0 * mx.stop_gradient(rv / mx.sqrt(1.0 - fv)) if large else _FAR
+    X = mx.where(front, far, X)
     Y = mx.where(front, 0.0, Y)
     sth, cth = sincos(thv)
     x0, y0 = X * cth + Y * sth, -X * sth + Y * cth
-    e0 = shape_cols_oblate(x0, y0, rv, fv, _AREA)[..., 0]
+    if large:
+        e0 = shape_cols_oblate(x0, y0, rv, fv, _AREA, large_occultor=True)[..., 0]
+    else:
+        e0 = shape_cols_oblate(x0, y0, rv, fv, _AREA)[..., 0]
     pos = rv > 0.0
     return mx.where(pos, e0 / mx.where(pos, math.pi * rv * rv, 1.0), 0.0)
 
@@ -987,22 +1201,32 @@ def _eclipse_turned(a, b, k, h, ew=False):
     return dev, ci, turned, b_occ, kc, hc
 
 
-def _eclipse_contacts(period, a, b, r, f, theta, k=None, h=None, ew=False):
+def _eclipse_contacts(period, a, b, r, f, theta, k=None, h=None, ew=False,
+                      large=False):
     """The contact rule's split of an eclipse for the graph: dev (n,),
     mid-eclipse P (1/2 + dev) after mid-transit, and the turned transit's
-    four contact phases about it (n, 4), detached (interior split points)."""
+    four contact phases about it (n, 4) -- or with ``large`` its
+    (n, _N_EVENTS) kinks (_large_kinks) -- detached (interior split
+    points). The overlap of the turned transit is the eclipse's reflected
+    through the star's centre, so the two share their kinks."""
     if k is None:
         dev = mx.zeros_like(period)
+        if large:
+            return dev, _large_kinks(a, b, r, f, theta)
         cs = _contact_offsets_oblate(a, b, r, f, theta)
     else:
         dev, ci, turned, b_occ, kc, hc = _eclipse_turned(a, b, k, h, ew)
+        if large:
+            return dev, _large_kinks(a, b_occ, r, f, theta, kc, hc, ci,
+                                     consts=turned)
         cs = _contact_offsets_oblate(a, b_occ, r, f, theta, kc, hc, ci,
                                      consts=turned)
     cs = mx.stack([mx.reshape(c, (-1,)) for c in cs], axis=1)
     return dev, mx.stop_gradient(cs)
 
 
-def _eclipse_graph_contact(tau, rows, dev, cs, ew, exp_time, n_gl):
+def _eclipse_graph_contact(tau, rows, dev, cs, ew, exp_time, n_gl,
+                           large=False):
     """_eclipse_graph averaged over each exposure by the contact rule:
     Gauss-Legendre on the window split at the contacts, which are held
     about mid-eclipse (_eclipse_contacts) and move with it, as the kernel's
@@ -1014,29 +1238,33 @@ def _eclipse_graph_contact(tau, rows, dev, cs, ew, exp_time, n_gl):
     # the time since each point's own mid-eclipse, within half a period
     d = (tau - 0.5 * per) - per * mx.reshape(dev, (-1, 1))
     d = d - per * mx.round(d / per)
-    T, W = exposure_nodes(d, 0.0, mx.stop_gradient(per), exp_time,
-                          tuple(cs[:, j:j + 1] for j in range(4)), int(n_gl),
-                          dtype=tau.dtype)
+    if large:
+        T, W = _exposure_nodes_kinks(d, mx.stop_gradient(per), exp_time, cs,
+                                     int(n_gl), tau.dtype)
+    else:
+        T, W = exposure_nodes(d, 0.0, mx.stop_gradient(per), exp_time,
+                              tuple(cs[:, j:j + 1] for j in range(4)), int(n_gl),
+                              dtype=tau.dtype)
     T = T + (tau - d)[..., None]
-    vis = _eclipse_graph(mx.reshape(T, (n, -1)), *rows, ew=ew)
+    vis = _eclipse_graph(mx.reshape(T, (n, -1)), *rows, ew=ew, large=large)
     return mx.sum(mx.reshape(vis, T.shape) * W, axis=-1)
 
 
 _eclipse_block_fns: dict = {}
 
 
-def _eclipse_block_fn(ecc, ew, compiled, exp_time=0.0, n_gl=0):
+def _eclipse_block_fn(ecc, ew, compiled, exp_time=0.0, n_gl=0, large=False):
     """``run(tt, rows)`` for _in_blocks, as _block_fn's. ``n_gl`` > 0: the
     contact rule, the rows ending in (dev, cs) (_eclipse_contacts)."""
     def raw(tt, *rows):
         if n_gl:
             return _eclipse_graph_contact(tt, rows[:-2], *rows[-2:], ew,
-                                          exp_time, n_gl)
+                                          exp_time, n_gl, large)
         return _eclipse_graph(tt, *rows[:6], *(rows[6:] if ecc else ()),
-                              ew=ew)
+                              ew=ew, large=large)
     fn = raw
     if compiled:
-        key = (bool(ecc), bool(ew), float(exp_time), int(n_gl))
+        key = (bool(ecc), bool(ew), float(exp_time), int(n_gl), bool(large))
         fn = _eclipse_block_fns.get(key)
         if fn is None:
             fn = _eclipse_block_fns[key] = mx.compile(raw)
@@ -1047,7 +1275,7 @@ def _eclipse_block_fn(ecc, ew, compiled, exp_time=0.0, n_gl=0):
 def eclipse_dev_from_tau_oblate(tau, period, a, b, r, f, theta, k=None,
                                 h=None, ew=False, compile_blocks=False,
                                 use_metal=True, exp_time=0.0, mode=None,
-                                n_gl=5):
+                                n_gl=5, large_occultor=None):
     """A uniform oblate planet's secondary eclipse: the visible fraction of
     its disc minus 1 (0 out of eclipse, -1 in totality), so that the flux
     is 1 + fp (1 + this). ``tau`` is (n, m) or (m,), the time since each
@@ -1063,10 +1291,12 @@ def eclipse_dev_from_tau_oblate(tau, period, a, b, r, f, theta, k=None,
     ``eclipse_vis_oblate_contact_kernel`` for the contact rule) unless
     ``use_metal`` is False; anything else runs the graph, fp64 on the CPU
     stream in blocks of at most _OBLATE_BLOCK points, each compiled once
-    with ``compile_blocks``."""
+    with ``compile_blocks``. ``large_occultor``: as
+    flux_dev_from_tau_oblate's; such a planet runs the graph."""
     if tau.ndim not in (1, 2):
         raise ValueError(f"tau must be (m,) or (n, m); got {tau.shape}")
-    _check_domain(r, f)
+    large = _large_outline(r, f, large_occultor)
+    _check_domain(0.0 if large else r, f)
     squeeze = tau.ndim == 1
     tau2d = tau[None, :] if squeeze else tau
     ecc = k is not None
@@ -1078,8 +1308,8 @@ def eclipse_dev_from_tau_oblate(tau, period, a, b, r, f, theta, k=None,
     if tau2d.shape[0] != n:
         tau2d = mx.broadcast_to(tau2d, (n, tau2d.shape[1]))
     contact = mode == M._INT_CONTACT and exp_time != 0.0
-    if (use_metal and tau2d.dtype == mx.float32 and M._gpu_stream_active()
-            and M.metal_available()):
+    if (use_metal and not large and tau2d.dtype == mx.float32
+            and M._gpu_stream_active() and M.metal_available()):
         from .oblate import _in_domain
         if contact:
             from .metal_oblate import eclipse_vis_oblate_contact_kernel
@@ -1091,12 +1321,12 @@ def eclipse_dev_from_tau_oblate(tau, period, a, b, r, f, theta, k=None,
         out = mx.where(_in_domain(rows[3], rows[4])[:, None], out, mx.nan)
     elif contact:
         # the split depends on the parameters alone: once per set
-        split = _eclipse_contacts(*rows, ew=ew)
+        split = _eclipse_contacts(*rows, ew=ew, large=large)
         out = _in_blocks(_eclipse_block_fn(ecc, ew, compile_blocks, exp_time,
-                                           int(n_gl)),
+                                           int(n_gl), large),
                          tau2d, rows + list(split), 5 * int(n_gl),
-                         _OBLATE_BLOCK)
+                         _LARGE_BLOCK if large else _OBLATE_BLOCK)
     else:
-        out = _in_blocks(_eclipse_block_fn(ecc, ew, compile_blocks), tau2d,
-                         rows, 1, _OBLATE_BLOCK)
+        out = _in_blocks(_eclipse_block_fn(ecc, ew, compile_blocks, large=large),
+                         tau2d, rows, 1, _LARGE_BLOCK if large else _OBLATE_BLOCK)
     return out[0] if squeeze and n == 1 else out

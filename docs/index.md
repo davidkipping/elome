@@ -158,7 +158,7 @@ a spherical planet, and a moon orbits one.
 | batches of parameter sets | ✓ | ✓ | ✓ | ✓ | ✓ |
 | gradients in every parameter | ✓ | ✓ | ✓ | ✓ | ✓ |
 | float32 GPU kernels | ✓ | ✓ | ✓ | ✓ | the photometry |
-| occultor larger than the star | ✓ | ✗ | ✓ | ✓ | ✗ |
+| occultor larger than the star | ✓ | ✓ | ✓ | ✓ | ✗ |
 | `anvil` fitting target | ✓ | ✗ | ✗ | ✓ | ✓ |
 
 - **Eccentric orbits**: Elómë computes the light curve up to $e < 1$
@@ -178,8 +178,10 @@ a spherical planet, and a moon orbits one.
   one linear ephemeris.
 - **float32 GPU kernels**: polynomial laws beyond quadratic run as a
   float32 MLX graph instead.
-- **Occultor size**: an oblate planet needs $r_p \le (1-f)^{3/2}$, so
-  that its outline crosses the stellar limb at most twice.
+- **Occultor size**: an oblate or tidally locked planet larger than its
+  star, or long enough to cross the stellar limb four times, runs on the
+  MLX graph instead of the float32 GPU kernels (see
+  {doc}`spherical/large-occultors`).
 - **A planet with a moon**: the uniform, linear and quadratic laws are
   exact for each disc and take a closure where the two overlap on the
   star (see {doc}`moons/accuracy-and-fitting`). The planet's transit

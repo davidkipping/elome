@@ -30,11 +30,15 @@ What is specific to an oblate planet:
 
 ## The domain
 
-The model requires $r_p \le (1-f)^{3/2}$. Outside it a numpy input
-raises `ValueError` and an MLX array gives NaN; neither is `-inf`. Keep
-chains inside with the prior (a box on `f` must respect the limit at the
-largest `rp` the chains reach), or map a non-finite log-likelihood to
-`-inf` in your wrapper.
+Beyond $r_p \le (1-f)^{3/2}$ the model switches to its general form
+(see {doc}`geometry`). A likelihood that passes `rp` and `f` to
+`flux_dev_from_tau` as MLX arrays builds the two-crossing form unless it
+passes `large_occultor=True`, and that form gives NaN beyond its limit.
+NaN is not `-inf`. Either declare `large_occultor=True` when the chains
+may go there, at the general form's cost, or keep them inside with the
+prior (a box on `f` must respect the limit at the largest `rp` the
+chains reach), or map a non-finite log-likelihood to `-inf` in your
+wrapper.
 
 ## Near f = 0
 

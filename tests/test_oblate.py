@@ -73,8 +73,12 @@ def test_axes_and_domain():
     assert np.allclose(Av * Bv, 0.01, rtol=1e-15, atol=0)
     assert abs(A * B - 0.01) < 1e-17 and abs(B / A - 0.7) < 1e-15
     assert O.max_r_eff(0.5) == pytest.approx(0.5 ** 1.5)
-    with pytest.raises(ValueError, match="r_eff"):
-        el.flux_dev_oblate(f64([0.5]), f64([0.0]), 0.6, 0.5, W["hybrid4"], "hybrid4")
+    # beyond r_eff <= (1 - f)^(3/2) a host value takes the general form
+    # (tests/test_large_outline.py); an undeclared array is NaN there
+    assert np.isfinite(el.flux_dev_oblate(f64([0.5]), f64([0.0]), 0.6, 0.5,
+                                          W["hybrid4"], "hybrid4")).all()
+    assert np.isnan(el.flux_dev_oblate(f64([0.5]), f64([0.0]), f64(0.6), f64(0.5),
+                                       W["hybrid4"], "hybrid4")).all()
     for bad_f in (-0.1, 1.0):
         with pytest.raises(ValueError, match="flattening"):
             el.flux_dev_oblate(f64([0.5]), f64([0.0]), 0.1, bad_f, W["hybrid4"], "hybrid4")

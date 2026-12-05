@@ -36,10 +36,11 @@ import numpy as np
 
 from . import metal as M
 from .dtypes import fp64_on_cpu
-from .exposure import contact_offsets, contact_offsets_anchored, gauss_legendre
+from .exposure import contact_offsets, contact_offsets_anchored
 from .hybrid import combine_cols, get_law
 from .oblate import _F_SW
-from .oblate_tau import _contact_kh, _in_blocks, _orbit_consts, _sky
+from .oblate_tau import (_K_SPLIT, _contact_kh, _exposure_nodes_kinks, _in_blocks,
+                         _orbit_consts, _sky)
 from .rings import _check_ring, _crossings, ring_axes, shape_cols_ring
 from .trig import sincos
 
@@ -49,7 +50,6 @@ _TWO_PI = 2.0 * math.pi
 _N_SAMPLE = 48                                    # count samples per outline
 _N_EVENTS = 8                                     # kinks kept per outline
 _N_BISECT = {mx.float64: 40, mx.float32: 24}
-_K_SPLIT = 4                                      # split points per exposure
 # Evaluation points (sets x times x exposure nodes) per block of the graph
 # (oblate_tau._in_blocks): ~1 GB of fp64 intermediates and cache.
 _RING_BLOCK = 1 << 15
@@ -166,42 +166,6 @@ def ring_kinks(a, b, r, f, theta, ring_in, ring_out, ring_f, k=None, h=None):
             ci = M._ecc_shape(cols[0], cols[1], kk, hh)[2]
             return _ring_kinks(*cols[:8], kk, hh, ci)
         return _ring_kinks(*cols[:8])
-
-
-# --------------------------------------------------------------------------
-# exposures
-# --------------------------------------------------------------------------
-
-def _exposure_nodes_kinks(t, period, exp_time, kinks, n_gl, dtype):
-    """Nodes and weights over each exposure window [t - e/2, t + e/2],
-    split at the kinks inside it (the earliest _K_SPLIT; more in one
-    exposure would need kinks closer than exp_time / 5). t:
-    (n, ...) times since mid-transit; kinks: (n, E) phase offsets. Returns
-    (times, weights) with a trailing axis of (_K_SPLIT + 1) * n_gl,
-    weights summing to 1."""
-    xg, wg = gauss_legendre(n_gl)
-    xg, wg = mx.array(xg, dtype=dtype), mx.array(wg, dtype=dtype)
-    half = 0.5 * exp_time
-    t1, t2 = t - half, t + half
-    tc = mx.round(t / period) * period                    # the epoch's centre
-    extra = (1,) * (t.ndim - 1)
-    kn = mx.reshape(kinks, (kinks.shape[0],) + extra + (kinks.shape[-1],))
-    per = mx.reshape(period, (-1,) + extra + (1,)) if period.ndim else period
-    te = tc[..., None] + kn * (per / _TWO_PI)
-    inside = (te > t1[..., None]) & (te < t2[..., None])
-    key = mx.sort(mx.where(inside, te, mx.inf), axis=-1)[..., :_K_SPLIT]
-    edges = [t1] + [mx.where(mx.isinf(key[..., j]), t2, key[..., j]) for j in range(_K_SPLIT)] + [t2]
-    for i in range(1, len(edges)):
-        edges[i] = mx.maximum(edges[i], edges[i - 1])
-    times, weights = [], []
-    for i in range(len(edges) - 1):
-        lo, hi = edges[i], edges[i + 1]
-        mid, hw = 0.5 * (lo + hi), 0.5 * (hi - lo)
-        times.append(mid[..., None] + hw[..., None] * xg)
-        weights.append(hw[..., None] * wg / exp_time)
-    W = mx.concatenate(weights, axis=-1)
-    W = W / mx.sum(W, axis=-1, keepdims=True)
-    return mx.concatenate(times, axis=-1), W
 
 
 # --------------------------------------------------------------------------

@@ -27,9 +27,14 @@ Three regimes, as masks:
   ellipse: even moments are 2 pi times a zero-frequency Fourier
   coefficient, each pole is -(pi/p) Re sum of N/D' over the roots inside
   |z| < 1. No intersections, no arcs, no logs;
-* partial -- exactly two limb crossings (guaranteed for planets: the
-  domain r <= (1 - f)^(3/2) makes A^2/B <= 1), one ellipse arc and one
+* partial -- exactly two limb crossings (guaranteed inside the domain
+  r <= (1 - f)^(3/2), which makes A^2/B <= 1), one ellipse arc and one
   star arc.
+
+Beyond that domain -- an outline larger than the star, or one that can
+cross the limb four times -- the columns take a general form instead
+(``_generator_cols_large``, built in only where needed: ``_large_outline``),
+the ringed planet's rule for one outline.
 
 Below a flattening f_sw (1e-10 fp64, 1e-5 fp32) the value is the spherical
 closed forms': the quartic's leading coefficient S2 ~ r^2 f / 2 vanishes
@@ -742,6 +747,168 @@ def _pole_arc(S0, S1, S2, K0, K1, p, z0, lo, hi):
 
 
 # --------------------------------------------------------------------------
+# an outline beyond the two-crossing domain: up to four limb crossings
+# --------------------------------------------------------------------------
+
+def _outline_arcs(bps, valid):
+    """Sub-arcs of one closed curve between its valid breakpoints (lists),
+    as (lo, hi, ok) lists of fixed length len(bps): sorted, the last
+    wrapping round; no breakpoint at all is one whole turn."""
+    key = mx.sort(mx.stack([mx.where(v, b, mx.inf) for b, v in zip(bps, valid)], -1), axis=-1)
+    n = sum(v.astype(mx.int32) for v in valid)
+    K = len(bps)
+    first = mx.where(n > 0, key[..., 0], 0.0)
+    los, his, oks = [], [], []
+    for i in range(K):
+        lo = key[..., i]
+        nxt = key[..., i + 1] if i + 1 < K else first
+        hi = mx.where(i + 1 < n, nxt, first + _TWO_PI)
+        ok = (i < n) | ((n == 0) & (i == 0))
+        lo = mx.where((n == 0) & (i == 0), 0.0, lo)
+        hi = mx.where((n == 0) & (i == 0), _TWO_PI, hi)
+        los.append(mx.where(ok, lo, 0.0))
+        his.append(mx.where(ok, hi, 0.0))
+        oks.append(ok)
+    return los, his, oks
+
+
+def _h(n_or_p, s, even):
+    """The potential h(s) of one generator column: h_n(s) for mu^{2n}, or
+    1/(2p(p - s)) for a pole at level p."""
+    if even:
+        al = _alpha(_N_MAX)[n_or_p]
+        acc = 0.0 * s
+        for k in range(len(al) - 1, -1, -1):
+            acc = acc * s + float(al[k])
+        return acc
+    p = n_or_p
+    return 1.0 / (2.0 * p * (p - s))
+
+
+# a membership the arcs' corners do not decide (an outline against the
+# star, the limb against an outline) is read at three points of each arc (a
+# quarter, half and three quarters along), each test taking the reading
+# farthest from its boundary: an arc has no corner with the curve it is
+# tested against, so every interior point gives the same answer -- except
+# one where the curve merely touches it (a tangency), which a single
+# midpoint can land on: an outline with no corners is one arc, 0 to 2 pi,
+# read at pi
+_SAMPLES = (0.5, 0.25, 0.75)
+
+
+def _decisive(ms):
+    """The margin of largest magnitude among the samples' margins."""
+    best = ms[0]
+    for m in ms[1:]:
+        best = mx.where(mx.abs(m) > mx.abs(best), m, best)
+    return best
+
+
+def _generator_cols_large(x0, y0, r, f, law):
+    """generator_cols_oblate for an outline that may leave the two-crossing
+    domain: a planet larger than the star, or one long enough to cross its
+    limb four times. The ringed planet's region rule (``rings``) for one
+    outline: the ellipse is cut at every limb crossing (up to four), each
+    sub-arc inside the star is integrated (even moments by their Fourier
+    sums, or by Gauss-Legendre on an outline larger than the star, where
+    those cancel; poles by partial fractions), and so is each limb arc
+    inside the ellipse (h(1) times its angle); membership is read at three
+    points of each arc, never near a crossing. Lanes with f below f_sw are
+    evaluated at f = f_sw, as generator_cols_oblate's (shape_cols_oblate
+    takes the sphere's value there), so the outline is never a circle."""
+    law = get_law(law)
+    dt = x0.dtype
+    zero = x0 * 0.0 + y0 * 0.0 + r * 0.0 + f * 0.0
+    x0, y0, r, f = x0 + zero, y0 + zero, r + zero, f + zero
+    small = f < _F_SW[dt]
+    fs = mx.where(small, _F_SW[dt] + (f - _sg(f)), f)
+    a, b = axes(r, fs)
+    gx0, gy0, ga, gb = _sg(x0), _sg(y0), _sg(a), _sg(b)
+    phis, valid = _limb_candidates(gx0, gy0, ga, gb, dt)
+    eps = law.eps
+    ncol = 3 + len(eps)
+    occ = [0.0 * x0 for _ in range(ncol)]
+    # the ellipse's sub-arcs inside the star
+    los, his, oks = _outline_arcs(phis, valid)
+    LO, HI = _sg(mx.stack(los, -1)), _sg(mx.stack(his, -1))
+    OK = mx.stack(oks, -1)
+    m_star = []
+    for t in _SAMPLES:
+        sm_, cm_ = sincos(LO + t * (HI - LO))
+        xs, ys = gx0[..., None] + ga[..., None] * cm_, gy0[..., None] + gb[..., None] * sm_
+        m_star.append(1.0 - (xs * xs + ys * ys))
+    keep = OK & (_decisive(m_star) > 0.0)
+    shp = LO.shape
+
+    def bx(v):
+        return mx.broadcast_to(v[..., None], shp)
+    X0, Y0, A, B = bx(x0), bx(y0), bx(a), bx(b)
+    S0, S1, S2, K0, K1 = _coeffs(X0, Y0, A, B)
+    q = _q_coeffs(S0, S1, S2, K0, K1, _N_MAX)
+    big = bx(ga > 1.0)
+    cols = [mx.where(big, g_, c_) for g_, c_ in
+            zip(_even_arc_gl(X0, Y0, A, B, LO, HI, _N_MAX), _even_arc(q, LO, HI))]
+    hS0, hS1, hS2, _, _ = _coeffs(gx0, gy0, ga, gb)
+    for e in eps:
+        p = 1.0 + e
+        z0 = [_C(mx.broadcast_to(z.re[..., None], shp), mx.broadcast_to(z.im[..., None], shp))
+              for z in (zz.sg() for zz in _roots(hS0, hS1, hS2, p))]
+        cols.append(_pole_arc(S0, S1, S2, K0, K1, p, z0, LO, HI))
+    # gradient-only corner terms at both ends of every arc, h at the corner
+    # (s = 1 there: each end is a limb crossing, or the arc is a whole turn
+    # and the two cancel)
+    gX0, gY0, gA, gB = _sg(X0), _sg(Y0), _sg(A), _sg(B)
+    sl, cl = sincos(LO)
+    sh, ch = sincos(HI)
+
+    def C(sn, cs):
+        xp, yp = gX0 + gA * cs, gY0 + gB * sn
+        xl, yl = X0 + A * cs, Y0 + B * sn
+        return xp * yl - yp * xl, xp * xp + yp * yp
+    Cl, s_lo = C(sl, cl)
+    Ch, s_hi = C(sh, ch)
+    hs = [(n, True) for n in range(3)] + [(1.0 + e, False) for e in eps]
+    for idx, (arg, even) in enumerate(hs):
+        corner = _h(arg, s_lo, even) * Cl - _h(arg, s_hi, even) * Ch
+        corner = corner - _sg(corner)
+        occ[idx] = occ[idx] + mx.sum(mx.where(keep, cols[idx] + corner, 0.0), axis=-1)
+    # the star's limb arcs inside the ellipse
+    limb_th = []
+    for ph in phis:
+        s_, c_ = sincos(ph)
+        limb_th.append(_mod2pi(mx.arctan2(gy0 + gb * s_, gx0 + ga * c_)))
+    h1 = [1.0 / (2.0 * (n + 1.0)) for n in range(3)] + [1.0 / (2.0 * (1.0 + e) * e) for e in eps]
+    for lo, hi, ok in zip(*_outline_arcs(limb_th, valid)):
+        m_in = []
+        for t in _SAMPLES:
+            sm_, cm_ = sincos(lo + t * (hi - lo))
+            u, v = (cm_ - gx0) / ga, (sm_ - gy0) / gb
+            m_in.append(1.0 - (u * u + v * v))
+        w = mx.where(ok & (_decisive(m_in) > 0.0), _sg(hi - lo), 0.0)
+        for idx in range(ncol):
+            occ[idx] = occ[idx] + w * h1[idx]
+    return [-o for o in occ]
+
+
+def _large_outline(r, f, large_occultor=None):
+    """Whether an oblate planet's columns must take the four-crossing form
+    (_generator_cols_large): may the outline leave the domain
+    r <= (1 - f)^(3/2), inside which it crosses the limb at most twice?
+    Host r and f decide for themselves. For an array, ``large_occultor``,
+    or failing that a declaration of True (``hybrid.large_occultors``);
+    anything else is no, and the two-crossing columns are NaN outside
+    their domain, never a wrong value."""
+    if isinstance(r, mx.array) or isinstance(f, mx.array):
+        if large_occultor is not None:
+            return bool(large_occultor)
+        from .hybrid import _LARGE
+        return _LARGE.get() is True
+    rv = np.asarray(r, dtype=np.float64)
+    fv = np.clip(np.asarray(f, dtype=np.float64), 0.0, 1.0)
+    return bool(np.any(rv > max_r_eff(fv) * (1.0 + 1e-12)))
+
+
+# --------------------------------------------------------------------------
 # the columns
 # --------------------------------------------------------------------------
 
@@ -896,23 +1063,35 @@ def _to_dtype(v, dt):
 
 
 @fp64_on_cpu(any_arg=True)
-def shape_cols_oblate(x0, y0, r, f, law) -> mx.array:
+def shape_cols_oblate(x0, y0, r, f, law, large_occultor=None) -> mx.array:
     """Shape-basis columns [E0, T_1..T_n] of an oblate planet, stacked on a
     trailing axis -- the spherical path's ``hybrid.shape_cols`` layout and
     ``ld_basis`` contract (flux - 1 == (B @ c) / (N @ c), c = (1, -w),
     N = hybrid_norms(law)). (x0, y0): centre in the principal frame
-    (``principal_frame``); r: area-equivalent radius; f: flattening, with
-    r <= (1 - f)^(3/2). y0, r and f arrays are cast to x0's dtype."""
+    (``principal_frame``); r: area-equivalent radius; f: flattening. y0, r
+    and f arrays are cast to x0's dtype.
+
+    Inside r <= (1 - f)^(3/2) the outline crosses the stellar limb at most
+    twice, and the columns take that case's closed forms. Beyond it -- a
+    planet larger than the star, or a long one that can cross the limb
+    four times -- they take a general form, built in only where needed:
+    host r and f decide for themselves, and for arrays
+    ``large_occultor=True`` builds it in. Without it, array values beyond
+    the domain give NaN."""
     law = get_law(law)
     dt = x0.dtype
-    _check_domain(r, f)
+    large = _large_outline(r, f, large_occultor)
+    if large:
+        _check_domain(0.0, f)
+    else:
+        _check_domain(r, f)
     y0, r, f = (_to_dtype(v, dt) for v in (y0, r, f))
     # below f_sw the value is the sphere's, but d/df is not 0 (a sphere's
     # light curve has a slope in f, and fits start there): it comes from
     # the ellipse at f = f_sw (an O(f_sw) bias), its other tangents cut
     small = (f + 0.0 * x0) < _F_SW[dt]
     gx0, gy0, gr = (mx.where(small, _sg(v), v) for v in (x0, y0, r))
-    gen = generator_cols_oblate(gx0, gy0, gr, f, law)
+    gen = (_generator_cols_large if large else generator_cols_oblate)(gx0, gy0, gr, f, law)
     S = law.generator_matrix()
     obl = [gen[0]] + [_combine(gen, S[j]) for j in range(law.n_w)]
     rr = r + 0.0 * x0
@@ -921,8 +1100,13 @@ def shape_cols_oblate(x0, y0, r, f, law) -> mx.array:
     # on every lane -- 0 * inf would be NaN in d/dx0, d/dy0
     tiny = (10.0 * (2.220446049250313e-16 if dt == mx.float64 else 1.1920929e-07)) ** 2
     z = mx.sqrt(mx.maximum(x0 * x0 + y0 * y0, tiny))
-    sph = _sph_cols(z, rr, law)
-    ok = _in_domain(rr, f + 0.0 * x0)
+    if large:
+        sph = _sph_cols(z, rr, law, large_occultor=True)
+        ff = f + 0.0 * x0
+        ok = (ff >= 0.0) & (ff < 1.0)
+    else:
+        sph = _sph_cols(z, rr, law)
+        ok = _in_domain(rr, f + 0.0 * x0)
     cols = [mx.where(ok, mx.where(small, sph[..., k] + (obl[k] - _sg(obl[k])), obl[k]),
                      mx.nan)
             for k in range(law.n_col)]
@@ -930,10 +1114,10 @@ def shape_cols_oblate(x0, y0, r, f, law) -> mx.array:
 
 
 @fp64_on_cpu(any_arg=True)
-def flux_dev_oblate(x0, y0, r, f, w, law) -> mx.array:
+def flux_dev_oblate(x0, y0, r, f, w, law, large_occultor=None) -> mx.array:
     """F - 1 for an oblate planet and a hybrid law with shape weights w
     (a host sequence, (n_w,) or (..., n_w)); arguments as
     ``shape_cols_oblate``."""
-    B = shape_cols_oblate(x0, y0, r, f, law)
+    B = shape_cols_oblate(x0, y0, r, f, law, large_occultor)
     cols = [B[..., k] for k in range(B.shape[-1])]
     return combine_cols(cols, w, law)

@@ -45,9 +45,12 @@ What differs:
   in $\mu$ has no elementary form along an ellipse; the hybrid laws were
   built so that every term does. They are also more accurate than the
   quadratic law for real stars (see {doc}`../spherical/limb-darkening`).
-- **A domain:** $r_p \le (1-f)^{3/2}$, so that the planet crosses the
-  stellar limb at most twice. That is 0.59 at $f = 0.3$ and 0.35 at
-  $f = 0.5$, which covers planets.
+- **Two forms by size.** Inside $r_p \le (1-f)^{3/2}$ (0.59 at
+  $f = 0.3$, 0.35 at $f = 0.5$, which covers planets around ordinary
+  stars) the planet crosses the stellar limb at most twice, and takes
+  the fast closed forms and GPU kernels. Beyond it, a planet larger than
+  its star or one long enough to cross the limb four times takes a
+  general form on the MLX graph (see {doc}`geometry`).
 - **Eccentricity up to 0.999**, against any $e < 1$ for a spherical
   planet.
 - **Cost.** An evaluation costs tens of times a spherical one. It is still

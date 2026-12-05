@@ -3,6 +3,31 @@
 All notable changes to Elómë. Versioning: semantic-ish (MAJOR.MINOR.PATCH);
 every release is tagged `vX.Y.Z` in git.
 
+## [Unreleased]
+
+### Added
+- **Oblate and tidally locked planets of any size.** An outline beyond
+  $r_p \le (1-f)^{3/2}$ -- a planet larger than its star, such as one
+  transiting a white dwarf, or one long enough to cross the stellar limb
+  four times -- used to raise `ValueError` (or give NaN for arrays). It
+  now takes a general form: the ellipse is cut at every limb crossing,
+  each piece inside the star and each limb arc inside the ellipse is
+  integrated, and a star wholly hidden is covered. This holds for
+  transits, secondary eclipses and tidally locked planets, circular or
+  eccentric, under every exposure rule, in `TransitModel`,
+  `light_curves`, `light_curve_mx` and `flux_dev_from_tau`, with
+  gradients. float64 agrees with an independent quadrature to
+  $10^{-14}$; float32 is within the rounding of the planet's sky
+  position, from $4\times10^{-7}$ at `rp = 1.5` to $2\times10^{-6}$ at
+  7.28. The contact rule splits each exposure where the number of limb
+  crossings changes.
+- The general form runs on the MLX graph in both precisions; the float32
+  GPU kernels keep the two-crossing form. Host values and `TransitModel`
+  choose for themselves; an MLX array passed to `flux_dev_from_tau`
+  takes the general form with `large_occultor=True` and gives NaN beyond
+  the domain without it. A planet inside the domain runs exactly as
+  before.
+
 ## [0.25.2] — 2026-11-29
 
 ### Performance

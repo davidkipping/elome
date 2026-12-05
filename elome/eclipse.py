@@ -240,7 +240,8 @@ def _eclipse_dev_contact(tau2d, period, a, b, r, fp, k, h, exp_time, n_gl):
 
 @fp64_on_cpu
 def eclipse_dev_from_tau(tau, period, a, b, r, fp, f=None, theta=None, k=None,
-                         h=None, exp_time=0.0, mode=None, n_sub=1, n_gl=5):
+                         h=None, exp_time=0.0, mode=None, n_sub=1, n_gl=5,
+                         large_occultor=None):
     """F - 1 of a secondary eclipse, fp (1 + visible-fraction deviation),
     (n, m) -- or (m,) for 1-D tau and no per-chain parameters. ``f`` given:
     an oblate planet (``theta`` defaulting to 0). ``mode``: metal._INT_NONE,
@@ -248,14 +249,19 @@ def eclipse_dev_from_tau(tau, period, a, b, r, fp, f=None, theta=None, k=None,
     the transit graph's) or _INT_CONTACT (``n_gl`` Gauss-Legendre nodes per
     piece of the exposure split at the contacts: _eclipse_dev_contact, and
     oblate_tau.eclipse_dev_from_tau_oblate for an oblate planet). fp32 on
-    the GPU stream: the Metal kernels, the exposure rule in them."""
+    the GPU stream: the Metal kernels, the exposure rule in them -- except
+    for an oblate planet beyond the two-crossing domain
+    (oblate._large_outline; ``large_occultor`` for array values), which
+    takes the graph."""
     if tau.ndim not in (1, 2):
         raise ValueError(f"tau must be (m,) or (n, m); got {tau.shape}")
     oblate = f is not None
     contact = mode == M._INT_CONTACT and exp_time != 0.0
+    large = False
     if oblate:
-        from .oblate import _check_domain
-        _check_domain(r, f)
+        from .oblate import _check_domain, _large_outline
+        large = _large_outline(r, f, large_occultor)
+        _check_domain(0.0 if large else r, f)
     squeeze = tau.ndim == 1
     tau2d = tau[None, :] if squeeze else tau
     ecc = k is not None
@@ -275,7 +281,7 @@ def eclipse_dev_from_tau(tau, period, a, b, r, fp, f=None, theta=None, k=None,
         from .oblate_tau import eclipse_dev_from_tau_oblate
         vis = eclipse_dev_from_tau_oblate(tau2d, per_c, a_c, b_c, r_c, *pc[5:7],
                                           *kh, exp_time=exp_time, mode=mode,
-                                          n_gl=int(n_gl))
+                                          n_gl=int(n_gl), large_occultor=large)
         out = _fp_times(vis, fp_c)
         return out[0] if squeeze and n == 1 else out
     if contact:
@@ -283,7 +289,7 @@ def eclipse_dev_from_tau(tau, period, a, b, r, fp, f=None, theta=None, k=None,
                                    exp_time, int(n_gl))
         return out[0] if squeeze and n == 1 else out
     if (tau2d.dtype == mx.float32 and M._gpu_stream_active()
-            and M.metal_available()):
+            and M.metal_available() and not large):
         if oblate:
             from .metal_oblate import eclipse_vis_oblate_kernel
             from .oblate import _in_domain
@@ -308,7 +314,7 @@ def eclipse_dev_from_tau(tau, period, a, b, r, fp, f=None, theta=None, k=None,
     if oblate:
         from .oblate_tau import eclipse_dev_from_tau_oblate
         vis = eclipse_dev_from_tau_oblate(tt, per_c, a_c, b_c, r_c, *pc[5:7],
-                                          k=kh[0], h=kh[1])
+                                          k=kh[0], h=kh[1], large_occultor=large)
         vis = mx.reshape(vis, (n, m * nodes))
     else:
         vis = _vis_dev_spherical(tt, per_c, a_c, b_c, r_c, *kh)

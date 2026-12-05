@@ -423,8 +423,9 @@ def test_keyword_errors():
 
 
 def test_domain():
-    with pytest.raises(ValueError, match="r_eff"):
-        flux(TAU, 0.3, 0.6, f=0.5)
+    # beyond r_eff <= (1 - f)^(3/2) a host value takes the general form
+    # (tests/test_large_outline.py)
+    assert np.isfinite(flux(TAU, 0.3, 0.6, f=0.5)).all()
     with pytest.raises(ValueError, match="flattening"):
         flux(TAU, 0.3, 0.1, f=1.0)
     # array arguments are never read back (mx.compile); NaN outside instead

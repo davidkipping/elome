@@ -63,19 +63,41 @@ planet takes any $e < 1$).
   $b$ can look alike. That is a property of the data, and matters for
   sampling; see {doc}`fitting`.
 
-## The domain
+## Two limb crossings, or more
 
-Elómë requires
+Inside
 
 $$
-r_p \le (1-f)^{3/2},
+r_p \le (1-f)^{3/2}
 $$
 
-which keeps the planet small enough that its outline crosses the stellar
-limb at most twice. The limit is 0.59 at $f = 0.3$ and 0.35 at $f = 0.5$.
-Outside it, a Python number or numpy array raises `ValueError`, and an
-MLX array (inside a traced or compiled function, where nothing can be
-raised) gives NaN.
+the planet's outline crosses the stellar limb at most twice. The limit
+is 0.59 at $f = 0.3$ and 0.35 at $f = 0.5$. There the light curve takes
+closed forms for one arc of the ellipse and one of the limb, and in
+float32 the GPU kernels.
+
+Beyond it the outline may be larger than the star (a planet around a
+white dwarf), or long enough to cross the limb four times. Elómë then
+cuts the ellipse at every limb crossing, integrates each piece inside
+the star and each arc of the limb inside the ellipse, and covers the case
+where the star is wholly hidden. For an outline larger than the star the
+even terms are integrated along each arc by Gauss-Legendre, because
+their Fourier sums cancel there. This general form runs on the MLX graph
+in both precisions; the GPU kernels do not have it.
+
+Which form a call takes:
+
+- **Python numbers and numpy arrays** choose for themselves.
+- **`TransitModel`** chooses from the parameter values it can read:
+  always eagerly and under `mx.grad`. Inside a caller's `mx.compile` or
+  `mx.vmap`, where values cannot be read, it takes the two-crossing form.
+- **An MLX array passed to `flux_dev_from_tau`** takes the general form
+  only with `large_occultor=True`.
+
+A call that takes the two-crossing form for a planet beyond its limit
+gives NaN, never a wrong value. The flattening must lie in $[0, 1)$:
+outside it, a Python number or numpy array raises `ValueError` and an MLX
+array gives NaN.
 
 ## Spherical as a special case
 

@@ -174,15 +174,19 @@ def test_errors():
     ms = el.TransitModel(spherical(), T, dtype=mx.float64)
     with pytest.raises(ValueError, match="build a new TransitModel"):
         ms.light_curve(P())
-    with pytest.raises(ValueError, match="r_eff"):
-        m.light_curve(P(rp=0.6, f=0.5))
+    # beyond r_eff <= (1 - f)^(3/2): the general form (test_large_outline)
+    assert np.isfinite(m.light_curve(P(rp=0.6, f=0.5))).all()
 
 
-def test_out_of_domain_array_is_nan():
+def test_out_of_domain_traced_is_nan():
+    """Values the model can read (eagerly, or under mx.grad) choose the form
+    for themselves; traced ones (a caller's mx.compile) cannot, and take the
+    two-crossing form, NaN beyond its domain."""
     with mx.stream(mx.cpu):
         m = el.TransitModel(P(), T, dtype=mx.float64)
-        out = np.asarray(m.light_curve_mx(P(rp=mx.array(0.6, dtype=mx.float64),
-                                            f=mx.array(0.5, dtype=mx.float64))))
+        r, f = mx.array(0.6, dtype=mx.float64), mx.array(0.5, dtype=mx.float64)
+        assert np.isfinite(np.asarray(m.light_curve_mx(P(rp=r, f=f)))).all()
+        out = np.asarray(mx.compile(lambda r, f: m.light_curve_mx(P(rp=r, f=f)))(r, f))
     assert np.isnan(out[len(T) // 2])
 
 

@@ -1860,12 +1860,17 @@ def flux_dev_from_tau(tau: mx.array, period, a, b, r, u1=None, u2=None, *,
             large-occultor form of its columns, accurate at any size. The
             default leaves it out, for speed: beyond the star the float32
             error then grows as the size^5 (hybrid4: 6e-4 at r = 7.28).
-            TransitModel and anvil's targets set it themselves.
+            For an oblate or tidally locked planet, True builds in the
+            general form for an outline beyond r <= (1 - f)^(3/2) (larger
+            than the star, or crossing its limb four times), on the MLX
+            graph; without it such an array value gives NaN. TransitModel
+            and anvil's targets set it themselves.
         f, theta: an oblate planet (``elome.oblate``): projected
             flattening f = 1 - B/A and the sky angle of its long axis from
             the direction of motion at transit, scalars or (n,). ``r`` is
-            then the area-equivalent radius sqrt(A B), with
-            r <= (1 - f)^(3/2). Hybrid laws only. Omit both for a
+            then the area-equivalent radius sqrt(A B), of any size: beyond
+            r <= (1 - f)^(3/2) the general form (``large_occultor``). Hybrid
+            laws only. Omit both for a
             spherical planet (the default, whose paths they do not touch);
             theta defaults to 0 when f is given (sky frame and theta
             convention: ``oblate_tau``); the contacts are solved per side.
@@ -2022,7 +2027,7 @@ def flux_dev_from_tau(tau: mx.array, period, a, b, r, u1=None, u2=None, *,
         from .eclipse import eclipse_dev_from_tau
         return eclipse_dev_from_tau(tau, period, a, b, r, fp, f, theta,
                                     secosw, sesinw, float(exp_time), mode,
-                                    int(n_sub), int(n_gl))
+                                    int(n_sub), int(n_gl), large_occultor)
     if fp is not None:
         raise ValueError("fp= is a secondary eclipse's flux ratio; pass "
                          "transittype='secondary' too")
@@ -2084,7 +2089,7 @@ def flux_dev_from_tau(tau: mx.array, period, a, b, r, u1=None, u2=None, *,
                 0.0 if theta is None else theta,
                 limb_dark, u, float(exp_time), mode, int(n_gl), int(n_sub),
                 bool(ld_basis), secosw, sesinw, tidal=f is None,
-                mass_ratio=mass_ratio)
+                mass_ratio=mass_ratio, large_occultor=large_occultor)
         from .metal_hybrid import flux_dev_from_tau_hybrid
         return flux_dev_from_tau_hybrid(
             tau, period, a, b, r, limb_dark, u, float(exp_time), mode,

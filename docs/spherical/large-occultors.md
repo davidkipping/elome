@@ -4,8 +4,9 @@ A planet transiting a white dwarf can be several times larger than its
 star (WD 1856+534 b has $R_p/R_\star = 7.28$). Every entry point
 accepts `rp > 1`, with every limb-darkening law, in both precisions, with
 gradients, for a spherical planet, a ringed one and a planet crossing
-starspots alike. A ring may also be wider than the star around a planet
-that is not.
+starspots alike, and with the hybrid laws for an oblate or tidally locked
+planet. A ring may also be wider than the star around a planet that is
+not.
 
 A fourth regime then appears beside no overlap, partial overlap and a
 planet fully inside the disc: **total occultation**, $z \le r_p - 1$
@@ -96,6 +97,17 @@ table. With the polynomial law, use float64.
   float32 inputs). `TransitModel` decides from `rp`, `ring_out` and `f`;
   a direct call with them as arrays declares `large_occultor=True` as
   above.
+- **Oblate and tidally locked planets** take a general form beyond
+  $r_p \le (1-f)^{3/2}$, where the outline can cross the limb four
+  times or hide the whole star (see {doc}`../oblate/geometry`). It runs
+  on the MLX graph in both precisions, not the GPU kernels. float64
+  agrees with an independent quadrature to $10^{-14}$. The float32
+  error is the rounding of the planet's float32 sky position, so it
+  grows with the size: about $4\times10^{-7}$ at `rp = 1.5`,
+  $9\times10^{-7}$ at 3 and $2\times10^{-6}$ at 7.28. The contact rule
+  splits each exposure where the number of limb crossings changes.
+  `TransitModel` decides from its parameters, and a direct call with
+  them as arrays declares `large_occultor=True` as above.
 - **`rp = 1` exactly** is a degenerate point, where the contacts meet at
   $z = 0$. The result there is good to $5\times10^{-9}$ in float64 (to
   rounding for the hybrid laws) and $10^{-4}$ in float32, and finite

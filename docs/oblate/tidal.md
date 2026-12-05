@@ -95,7 +95,8 @@ dev = elome.flux_dev_from_tau(tau, 0.925, 2.99, 0.08, 0.1215,
 
 `elome.contact_offsets_tidal(a, b, rv, q, theta)` returns the four contact
 phases, and takes `k`, `h` and `mass_ratio`. It has the model's domain,
-below.
+below, and refuses a planet beyond the two-crossing limit, whose light curve
+has kinks that four contacts do not name.
 
 ## Shape, mass ratio and Love number
 
@@ -146,10 +147,8 @@ the domain whenever an eccentricity is passed, even one of 0: `secosw` and
 set of a `light_curves` batch that has one eccentric set. Inside it, $e = 0$
 is the circular model exactly.
 
-Three more conditions hold on any orbit:
+Two more conditions hold on any orbit:
 
-- The longest axis squared may not exceed the shortest, at periastron: the
-  oblate domain at every phase.
 - $|b|$ must lie inside the orbit, $\cos i < 1$.
 - `mass_ratio` must be finite and not negative (0 is no offset), and the
   offset under a tenth of the periastron distance. A hot Jupiter's is about
@@ -158,6 +157,13 @@ Three more conditions hold on any orbit:
 A value outside the domain raises an error for host numbers and gives NaN for
 arrays, as in the oblate mode. `tidal_q_from_hf` does the same when no $q$ has
 the Love number asked for.
+
+Size is not a condition. Where the longest axis squared exceeds the shortest
+at periastron, the outline may cross the limb more than twice at some phase,
+or be larger than the star, and the planet takes the oblate mode's general
+form, chosen in the same way (see {doc}`geometry`): host values and
+`TransitModel` choose for themselves, and an array passed to
+`flux_dev_from_tau` needs `large_occultor=True`.
 
 ## Symmetry
 
@@ -218,11 +224,15 @@ hybrid law. `ellc` has no twist, so `theta` is 0 in any comparison.
   would have to turn to keep it there, and the shape responds at once to the
   separation. Both are taken as given.
 - On an eccentric orbit $q$ has a narrower range, given above.
+- A planet beyond the two-crossing limit runs on the MLX graph, not the
+  float32 GPU kernels.
 
 ## Accuracy and cost
 
 The light curve agrees with an independent quadrature of the projected
 ellipse at each phase, built from the 3-D ellipsoid, and float32 stays within
-0.15 ppm of float64. A call costs about what an oblate one of the same
+0.15 ppm of float64; for a planet larger than its star, within the rounding
+of its float32 sky position, which grows with its size (see
+{doc}`../spherical/large-occultors`). A call costs about what an oblate one of the same
 flattening costs. See {doc}`accuracy-and-cost` for the oblate figures, which
 apply here.

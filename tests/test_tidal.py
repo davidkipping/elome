@@ -812,8 +812,11 @@ def test_domain_at_periastron():
 
 
 def test_domain_large_planet():
-    with pytest.raises(ValueError, match="long axis"):
-        flux(TAU, 0.3, 0.2, rv=0.6)
+    """Beyond the two-crossing domain a host value takes the general form
+    (tests/test_large_outline.py); an undeclared array is NaN there."""
+    assert np.isfinite(flux(TAU, 0.3, 0.2, rv=0.6)).all()
+    assert np.isnan(flux(TAU, 0.3, 0.2, rv=F64(0.6))).all()
+    assert np.isfinite(flux(TAU, 0.3, 0.2, rv=F64(0.6), large_occultor=True)).all()
 
 
 @pytest.mark.parametrize("dtype", [mx.float64] + ([mx.float32] if GPU else []),
@@ -935,12 +938,12 @@ def test_b_outside_the_orbit(dtype):
 @pytest.mark.skipif(not GPU, reason="needs Metal")
 @pytest.mark.parametrize("q", [0.99, -0.2, 0.3])
 def test_fp32_accepts_what_the_host_check_accepted(q):
-    """At the size limit, to fp64 rounding inside it."""
+    """At the size limit, to fp64 rounding inside it; past it, the general
+    form."""
     u, v = 1 + 3 * q, 1 - q
     rv = min(u, v) / max(u, v) ** 2 * (u * v) ** (1 / 3) * (1 - 1e-9)
     assert np.isfinite(flux(TAU, 0.0, q, rv=rv, dtype=mx.float32)).all()
-    with pytest.raises(ValueError, match="long axis"):
-        flux(TAU, 0.0, q, rv=rv * 1.001, dtype=mx.float32)
+    assert np.isfinite(flux(TAU, 0.0, q, rv=rv * 1.001, dtype=mx.float32)).all()
 
 
 def test_q_from_hf_domain():

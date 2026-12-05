@@ -937,15 +937,18 @@ class TransitModel:
         never share a trace."""
         return self._compiled_sets.setdefault(self._large, {})
 
-    def _large_flag(self, rp, f=None, ring_out=None):
+    def _large_flag(self, rp, f=None, ring_out=None, ecc=None):
         """The large_occultors flag for this evaluation: may an occultor's
         outline exceed the star -- r for a spherical planet, crossing spots
         or not, and r max(ring_out, 1 / sqrt(1 - f)) for a ringed one?
         Declared for the hybrid laws' spherical, spotted and ringed models
         (the ones with a large-occultor form); None when a value is
-        traced."""
-        if (self._hlaw is None or rp is None
-                or (self._oblate and not self._ringed)):
+        traced. For an oblate or locked planet (f holding tidal_q, with the
+        orbit's ecc), True where the outline may leave the two-crossing
+        domain (oblate._large_outline, oblate_tau._large_tidal), and None
+        otherwise -- also where a value is traced, whose two-crossing
+        columns are then NaN beyond that domain."""
+        if self._hlaw is None or rp is None:
             return None
 
         def host(v):
@@ -955,6 +958,18 @@ class TransitModel:
         R = host(rp)
         if R is None:
             return None
+        if self._oblate and not self._ringed:
+            F = host(f)
+            E = host(0.0 if ecc is None else ecc)
+            if F is None or E is None:
+                return None
+            if self._tidal:
+                from .oblate_tau import _large_tidal
+                large = _large_tidal(R, F, E if np.any(E > 0.0) else None)
+            else:
+                from .oblate import _large_outline
+                large = _large_outline(R, F)
+            return True if large else None
         if self._ringed:
             ro = host(ring_out)
             fv = host(0.0 if f is None else f)
@@ -1403,8 +1418,9 @@ class TransitModel:
 
     def _model_eval(self, params, uv, grad=True) -> mx.array:
         """_model_eval_set under the large_occultors flag of params.rp."""
-        self._large = self._large_flag(params.rp, getattr(params, "f", None),
-                                       getattr(params, "ring_out", None))
+        self._large = self._large_flag(
+            params.rp, params.tidal_q if self._tidal else getattr(params, "f", None),
+            getattr(params, "ring_out", None), params.ecc)
         with large_occultors(self._large):
             return self._model_eval_set(params, uv, grad)
 
@@ -1746,21 +1762,28 @@ class TransitModel:
         # MLX's compile exhausts the kernel's argument buffers and aborts
         # the process. So that one configuration runs uncompiled (the
         # kernels, and every graph on the CPU stream, compile normally).
-        if self.dtype == mx.float32 and not use_metal:
+        # So does a planet beyond the two-crossing domain in fp32 (self._large,
+        # whose traces this cache holds apart): the kernels have no general
+        # form, and it runs that graph.
+        if self.dtype == mx.float32 and (not use_metal or self._large):
             fn = raw
         else:
             whole = mx.compile(raw)
             nodes = oblate_tau._nodes_per_time(exp_time, mode, n_gl, 1)
+            large = bool(self._large)
 
             def fn(tt, t0, *rest):
                 # The graph (fp64) runs in blocks of _OBLATE_BLOCK points
+                # (_LARGE_BLOCK for the general form)
                 # (oblate_tau._in_blocks); compiling a blocked call whole
                 # traces every block, so a call larger than one block runs
                 # uncompiled around a compiled block instead.
                 n = max([x.shape[0] for x in (tt, t0, *rest[:6])
                          if x.ndim == 2] or [1])
+                block = (oblate_tau._LARGE_BLOCK if large
+                         else oblate_tau._OBLATE_BLOCK)
                 if (self.dtype == mx.float64 and n * tt.shape[-1] * nodes
-                        > oblate_tau._OBLATE_BLOCK):
+                        > block):
                     return raw(tt, t0, *rest, blocks=True)
                 return whole(tt, t0, *rest)
         self._compiled[key] = fn
@@ -1793,15 +1816,23 @@ class TransitModel:
                 tau, per, a, b, rp, f, th, k=k, h=h, ew=orbit == "ew",
                 compile_blocks=blocks, use_metal=use_metal,
                 exp_time=exp_time, mode=mode, n_gl=n_gl))
+        # as _oblate_fn's: a planet beyond the two-crossing domain in fp32
+        # runs the graph on the GPU, which mx.compile cannot take whole
+        if self.dtype == mx.float32 and self._large:
+            self._compiled[key] = raw
+            return raw
         whole = mx.compile(raw)
         nodes = 5 * n_gl if contact else 1
+        large = bool(self._large)
 
         def fn(tt, t0, *rest):
             # as _oblate_fn's: a call larger than one block runs uncompiled
             # around a compiled block
             n = max([x.shape[0] for x in (tt, t0, *rest[:6])
                      if x.ndim == 2] or [1])
-            if n * tt.shape[-1] * nodes > oblate_tau._OBLATE_BLOCK:
+            block = (oblate_tau._LARGE_BLOCK if large
+                     else oblate_tau._OBLATE_BLOCK)
+            if n * tt.shape[-1] * nodes > block:
                 return raw(tt, t0, *rest, blocks=True)
             return whole(tt, t0, *rest)
         self._compiled[key] = fn
@@ -1822,9 +1853,10 @@ class TransitModel:
                 _check_tidal_domain(
                     params.rp, params.tidal_q, params.a,
                     np.cos(np.radians(float(params.inc))),
-                    ev if ev > 0.0 else None, params.mass_ratio)
+                    ev if ev > 0.0 else None, params.mass_ratio,
+                    large=self._large is True)
         else:
-            _check_domain(params.rp, params.f)
+            _check_domain(0.0 if self._large else params.rp, params.f)
         t0_off, per, a, rp, ci, ci_py, gmask = self._prep(params, cast, rad,
                                                           is_arr)
         f = cast(params.tidal_q if self._tidal else params.f)
@@ -2377,8 +2409,9 @@ class TransitModel:
 
         stream = self._stream
         ctx = mx.stream(stream) if stream is not None else _nullcontext()
-        self._large = self._large_flag(cols["rp"], cols.get("f"),
-                                       cols.get("ring_out"))
+        self._large = self._large_flag(
+            cols["rp"], cols["tidal_q"] if self._tidal else cols.get("f"),
+            cols.get("ring_out"), cols["ecc"])
         view = None
         if self.dtype == mx.float64:
             view = self._view(cols["t0"], cols["per"], cols["a"], cols["inc"],
@@ -2462,9 +2495,9 @@ class TransitModel:
                     _check_tidal_domain(
                         cols["rp"], cols["tidal_q"], cols["a"], np.cos(inc),
                         ecc if bool(np.any(ecc > 0.0)) else None,
-                        cols["mass_ratio"])
+                        cols["mass_ratio"], large=self._large is True)
                 else:
-                    _check_domain(cols["rp"], cols["f"])
+                    _check_domain(0.0 if self._large else cols["rp"], cols["f"])
                 b_np = contact_geometry(
                     cols["a"], ecc, ecc * np.sin(w), np.cos(inc),
                     sqrt=np.sqrt, maximum=np.maximum)[1]

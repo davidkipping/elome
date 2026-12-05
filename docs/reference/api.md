@@ -286,12 +286,17 @@ Args:
         large-occultor form of its columns, accurate at any size. The
         default leaves it out, for speed: beyond the star the float32
         error then grows as the size^5 (hybrid4: 6e-4 at r = 7.28).
-        TransitModel and anvil's targets set it themselves.
+        For an oblate or tidally locked planet, True builds in the
+        general form for an outline beyond r <= (1 - f)^(3/2) (larger
+        than the star, or crossing its limb four times), on the MLX
+        graph; without it such an array value gives NaN. TransitModel
+        and anvil's targets set it themselves.
     f, theta: an oblate planet (``elome.oblate``): projected
         flattening f = 1 - B/A and the sky angle of its long axis from
         the direction of motion at transit, scalars or (n,). ``r`` is
-        then the area-equivalent radius sqrt(A B), with
-        r <= (1 - f)^(3/2). Hybrid laws only. Omit both for a
+        then the area-equivalent radius sqrt(A B), of any size: beyond
+        r <= (1 - f)^(3/2) the general form (``large_occultor``). Hybrid
+        laws only. Omit both for a
         spherical planet (the default, whose paths they do not touch);
         theta defaults to 0 when f is given (sky frame and theta
         convention: ``oblate_tau``); the contacts are solved per side.
@@ -1393,7 +1398,7 @@ z.shape + (1 + n_w,). Deviation form; 0 out of transit.
 ### `flux_dev_oblate`
 
 ```python
-flux_dev_oblate(x0, y0, r, f, w, law) -> mx.array
+flux_dev_oblate(x0, y0, r, f, w, law, large_occultor=None) -> mx.array
 ```
 
 ```text
@@ -1405,7 +1410,7 @@ F - 1 for an oblate planet and a hybrid law with shape weights w
 ### `shape_cols_oblate`
 
 ```python
-shape_cols_oblate(x0, y0, r, f, law) -> mx.array
+shape_cols_oblate(x0, y0, r, f, law, large_occultor=None) -> mx.array
 ```
 
 ```text
@@ -1413,8 +1418,16 @@ Shape-basis columns [E0, T_1..T_n] of an oblate planet, stacked on a
 trailing axis -- the spherical path's ``hybrid.shape_cols`` layout and
 ``ld_basis`` contract (flux - 1 == (B @ c) / (N @ c), c = (1, -w),
 N = hybrid_norms(law)). (x0, y0): centre in the principal frame
-(``principal_frame``); r: area-equivalent radius; f: flattening, with
-r <= (1 - f)^(3/2). y0, r and f arrays are cast to x0's dtype.
+(``principal_frame``); r: area-equivalent radius; f: flattening. y0, r
+and f arrays are cast to x0's dtype.
+
+Inside r <= (1 - f)^(3/2) the outline crosses the stellar limb at most
+twice, and the columns take that case's closed forms. Beyond it -- a
+planet larger than the star, or a long one that can cross the limb
+four times -- they take a general form, built in only where needed:
+host r and f decide for themselves, and for arrays
+``large_occultor=True`` builds it in. Without it, array values beyond
+the domain give NaN.
 ```
 
 ### `flux_dev_ring`
