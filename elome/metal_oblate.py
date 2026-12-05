@@ -1974,6 +1974,24 @@ _LG_EDGES = """
 """
 
 
+# The contact eclipse's skip (metal._TAU_SKIP) for an outline beyond the
+# two-crossing domain, whose cs row holds its kinks: the first is the first
+# contact, and the last finite one the last -- unless every slot is filled,
+# when kinks may lie beyond them and no exposure after them is skipped.
+_LG_SKIP = """
+    float sc0 = cs[y * NKINK_U], sc3 = sc0;
+    for (int c = 1; c < NKINK; ++c) {
+        float kt = cs[y * NKINK_U + (uint)c];
+        if (metal::isfinite(kt)) sc3 = kt;
+    }
+    bool sfull = metal::isfinite(cs[y * NKINK_U + (uint)(NKINK - 1)]);
+    float smg = 1e-3f * (sc3 - sc0) + 2e-6f * per;
+    bool skip = metal::isfinite(sc0) && sc3 > sc0
+                && (tau0 + hw_exp < sc0 - smg
+                    || (!sfull && tau0 - hw_exp > sc3 + smg));
+"""
+
+
 def _tri_vjp(body, plug):
     assert body.count(_TRI_PHI) == 1 and body.count(_TRI_TH) == 1
     chain = ("            float g_nu, g_ci;\n"
@@ -2189,7 +2207,8 @@ def flux_dev_from_tau_oblate_kernel(tau2d, per_c, a_c, b_c, r_c, f_c, th_c,
     if contact:
         cs = mx.stop_gradient(cs * (per_c / (2.0 * math.pi))[:, None])
     else:
-        cs = mx.zeros((n, 8 if large else 4), dtype=tau2d.dtype)
+        from .oblate_tau import _N_EVENTS
+        cs = mx.zeros((n, _N_EVENTS if large else 4), dtype=tau2d.dtype)
     orbit = "circ" if not ecc else ("eccew" if ew else "ecc")
     orbit = {"circ": "tri", "ecc": "triecc", "eccew": "trieccew"}[orbit] if tidal else orbit
     core = _make_core(law, exp_time, mode, n_gl, n_sub, orbit, basis, large)
@@ -2671,8 +2690,10 @@ def _ecl_ob_src(body: str, orbit: str, large: bool = False) -> str:
         if M._TAU_EDGES in body:              # the contact rule: the kinks
             from .oblate_tau import _N_EVENTS
             assert body.count(M._TAU_EDGES) == 1
-            body = body.replace(M._TAU_EDGES, _LG_EDGES.replace(
-                "NKINK_U", f"{_N_EVENTS}u").replace("NKINK", str(_N_EVENTS)))
+            assert body.count(M._TAU_SKIP) == 1
+            for old, new in ((M._TAU_EDGES, _LG_EDGES), (M._TAU_SKIP, _LG_SKIP)):
+                body = body.replace(old, new.replace(
+                    "NKINK_U", f"{_N_EVENTS}u").replace("NKINK", str(_N_EVENTS)))
     nth = plug["nth"]
     s = body.replace("ORB_LOAD\n", plug["load"]).replace("ECL_NODE", _ECL_NODE)
     s = re.sub(r"ORB_XYD\((\w+)\)", lambda m: plug["xyd"].replace("TT", m.group(1)), s)

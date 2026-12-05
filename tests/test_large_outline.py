@@ -637,3 +637,58 @@ def test_small_planets_keep_their_eclipse_kernel_sources():
         for body in (MO._ECL_OB_C_FWD, MO._ECL_OB_C_VJP):
             assert "ne < 4" in MO._ecl_ob_c_src(body, orbit, True)
             assert "ne < 4" not in MO._ecl_ob_c_src(body, orbit)
+            # the skip reads the kinks, not the transit's four contacts
+            assert "sfull" in MO._ecl_ob_c_src(body, orbit, True)
+            assert "cs[y * 4u" not in MO._ecl_ob_c_src(body, orbit, True)
+            assert "sfull" not in MO._ecl_ob_c_src(body, orbit)
+
+
+def _ecl_chains(dtype, a, b, r, f, theta, **kw):
+    """Several chains in one call: (n, 1) parameters over (n, npts) times."""
+    tau = 0.5 * P + np.linspace(-0.25, 0.25, 401)
+    col = (lambda v: mx.array(np.asarray(v, np.float64)[:, None], dtype=dtype))
+    with mx.stream(mx.gpu if dtype == mx.float32 else mx.cpu):
+        T = mx.array(np.tile(tau, (len(a), 1)), dtype=dtype)
+        out = el.flux_dev_from_tau(T, P, col(a), col(b), col(r), f=col(f),
+                                   theta=col(theta), transittype="secondary",
+                                   fp=1.0, large_occultor=True, **kw)
+        mx.eval(out)
+    return np.asarray(out, dtype=np.float64)
+
+
+ECL_CHAINS = [  # several chains of different sizes; one with six kinks
+    dict(a=[8.0, 8.0, 4.0], b=[0.4, 0.3, 0.2], r=[2.0, 0.9, 1.5],
+         f=[0.3, 0.5, 0.3], theta=[0.4, 1.1, 0.4]),
+    dict(a=[A_RS], b=[0.0], r=[0.5], f=[0.5], theta=[0.5 * math.pi]),
+]
+
+
+@pytest.mark.skipif(not GPU, reason="needs Metal")
+@pytest.mark.parametrize("rule", KRULES, ids=["none", "contact", "super"])
+@pytest.mark.parametrize("case", ECL_CHAINS, ids=["chains", "six-kinks"])
+def test_eclipse_kernel_chains_match_fp64(case, rule):
+    """Each chain's exposures are skipped outside its own kinks: the first
+    and the last finite one. The six-kink outline, which hides the whole
+    star, carries float32's own ~4e-6 (the fp32 graph's too)."""
+    ref = _ecl_chains(mx.float64, **case, **rule)
+    got = _ecl_chains(mx.float32, **case, **rule)
+    assert ref.min() < 0.9
+    assert np.abs(got - ref).max() < (3e-6 if len(case["a"]) > 1 else 6e-6)
+
+
+def test_transit_model_traced_ecc_keeps_a_large_oblate_outline():
+    """The orbit shapes a locked planet's outline only: an oblate planet's
+    form is chosen from rp and f, whether or not ecc can be read."""
+    p = _params("oblate")
+    t = np.linspace(-0.25, 0.25, 301)
+    with mx.stream(mx.cpu):
+        m = el.TransitModel(p, t, dtype=mx.float64)
+        lc = m.light_curve(p)
+
+        def traced(e):
+            q = copy.copy(p)
+            q.ecc = e
+            return m.light_curve_mx(q)
+        got = np.asarray(mx.compile(traced)(mx.array(0.0, dtype=mx.float64)))
+    assert lc.min() < 0.5 and np.isfinite(got).all()
+    assert np.abs(got - lc).max() < 1e-12

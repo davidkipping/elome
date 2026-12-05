@@ -960,10 +960,13 @@ class TransitModel:
             return None
         if self._oblate and not self._ringed:
             F = host(f)
-            E = host(0.0 if ecc is None else ecc)
-            if F is None or E is None:
+            if F is None:
                 return None
             if self._tidal:
+                # the orbit shapes a locked planet's outline only
+                E = host(0.0 if ecc is None else ecc)
+                if E is None:
+                    return None
                 from .oblate_tau import _large_tidal
                 large = _large_tidal(R, F, E if np.any(E > 0.0) else None)
             else:

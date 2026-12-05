@@ -556,8 +556,9 @@ def _contact_offsets_oblate(a, b, r, f, theta, k=None, h=None, ci=None,
 # average is correspondingly small.
 
 def _count(phi, a, b, ecc, r, f, cth, sth, dt, tidal=None):
-    """Limb crossings of the planet's outline at orbital phase phi (0 on
-    the far side); ``tidal`` as _q_and_slope's."""
+    """Limb crossings of the planet's outline at orbital phase phi (0 at
+    mid-transit, on the near side; 0 crossings on the far side);
+    ``tidal`` as _q_and_slope's."""
     if tidal is None:
         X, Y, _, _, front = _sky(phi, a, b, ecc)
     else:

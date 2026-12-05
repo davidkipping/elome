@@ -3,6 +3,23 @@
 All notable changes to Elómë. Versioning: semantic-ish (MAJOR.MINOR.PATCH);
 every release is tagged `vX.Y.Z` in git.
 
+## [0.26.1] — 2026-12-05
+
+### Fixed
+- **float32 secondary eclipses of large oblate planets under the contact
+  rule.** The GPU kernel skipped an exposure outside the event by reading
+  a transit's four contacts from the row of kinks that a planet beyond
+  the two-crossing domain carries instead. With several chains in one
+  call, or an outline with more than four kinks, exposures inside the
+  eclipse came out as zero or as another chain's: errors up to 0.4 in the
+  visible fraction. The skip now reads the kinks: the first, and the last
+  one found. float64, transits and the other exposure rules were not
+  affected.
+- A non-tidal oblate `TransitModel` evaluated where `ecc` cannot be read
+  (inside a caller's `mx.compile`) gave NaN for a planet beyond the
+  two-crossing domain. Only a locked planet's outline depends on the
+  orbit, so the form is now chosen from `rp` and `f` alone.
+
 ## [0.26.0] — 2026-12-05
 
 ### Added
