@@ -420,6 +420,25 @@ def test_contact_rule_against_the_exposure_average(kw):
     assert err[9] < 0.2 * err[5]
 
 
+def test_contact_rule_with_a_group_of_spots():
+    """Four spots smaller than the planet, crossed within one long-cadence
+    exposure: a dozen events in a window. Split at the earliest six, the
+    rest cost 5.5e-6 at n_gl = 9; split at every one, the rule converges as
+    for a single spot. float32 (the kernels' event search and columns)
+    follows float64 to its rounding."""
+    spots = [[-14.89, -22.63, 4.15, 0.78], [-15.99, -25.98, 4.01, 0.72],
+             [-21.64, -27.82, 5.31, 0.32], [-4.55, -27.71, 4.98, 0.3]]
+    p = P(spots=spots, prot=14.13, rp=0.1099, a=13.287, inc=88.066)
+    ts = np.linspace(-0.04, 0.0, 9)
+    ref = np.array([exposure_mean(p, ti) for ti in ts])
+    got = el.TransitModel(p, ts, integration="contact", exp_time=EXP, n_gl=9,
+                          dtype=mx.float64).light_curve(p)
+    assert np.max(np.abs(got - ref)) < 1e-7
+    g32 = el.TransitModel(p, ts, integration="contact", exp_time=EXP, n_gl=9,
+                          dtype=mx.float32).light_curve(p)
+    assert np.max(np.abs(g32 - got)) < 2e-6
+
+
 def test_contact_rule_beats_supersampling():
     p = P(spots=[[8.0, LAT_CHORD, 5.0, 0.3]], prot=4.0)
     ts = np.array([0.0, 0.005, 0.01])

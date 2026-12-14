@@ -55,9 +55,10 @@ Measured on an Apple M2 Max; each table names the script that produced it, and {
 Every spot's visible outline is integrated at every time, in transit or
 not, and each splits into arcs where it meets the limb, the planet and
 the other spots. The cost therefore grows with the number of spots. Under
-the contact rule an exposure also pays for its event search, and up to
-seven pieces of `n_gl` nodes each; most exposures need only one or two,
-and only the nodes of non-empty pieces are evaluated.
+the contact rule an exposure also pays for its event search, and a piece
+of `n_gl` nodes for each stretch between its events (up to seventeen);
+most exposures need only one or two, and only the nodes of non-empty
+pieces are evaluated.
 
 Fused float32 kernels, 512 parameter sets × 5,000 points spaced evenly
 over ±0.14 d about mid-transit (about half of them in transit), `hybrid4`, spots of 6–12°, two of them on the transit chord, on

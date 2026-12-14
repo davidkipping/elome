@@ -32,8 +32,8 @@ mid-transit; the spots see t - epoch, absolute. On the far side of the
 orbit the planet is moved off the star and the spots are still evaluated.
 
 **Exposures.** Instantaneous, or the contact rule (``exp_time`` > 0):
-each exposure window is split at the light curve's kinks inside it -- at
-most _K_SPLIT, earliest first -- and each piece integrated by
+each exposure window is split at the light curve's kinks inside it --
+every one, up to _K_SPLIT, earliest first -- and each piece integrated by
 Gauss-Legendre. The kinks are the planet's limb contacts (closed form, as
 the spherical rule's) and the times at which the number of planet-rim
 corners on a spot's visible rim changes: the planet touching a rim, or
@@ -45,7 +45,9 @@ a fraction of its radius (``sample_count``): a spot smaller than the
 planet is wholly covered for a while mid-crossing, and a pair of changes
 closer than a step that cancel is missed -- a brief graze, or a spot
 barely smaller than the planet, whose effect on the exposure is as
-small. Two
+small (the overlap grows as the 3/2 power of the depth, so a missed
+graze of width w costs about w^4: on grouped spots crossed in 30-minute
+exposures, 256 samples per exposure changed nothing measurable). Two
 slow kinks are not split: a rim reaching the limb (a spot rotating onto
 or off the disc) and two spots starting to overlap, both on the rotation
 time scale with a curvature, not a slope, discontinuity.
@@ -74,7 +76,12 @@ _TWO_PI = 2.0 * math.pi
 # columns hold their fp64 intermediates until evaluated
 _SPOT_BLOCK = 1 << 14
 _SPOT_BLOCK_KERNEL = 1 << 21                      # the kernels hold nothing per point
-_K_SPLIT = 6                                      # split points per exposure
+# split points per exposure: every event inside it, up to this many (a
+# group of spots smaller than the planet, crossed in one long exposure,
+# gives a dozen; split at six, the rest cost up to 5e-6 at n_gl = 9). Only
+# the pieces that exist are evaluated (_active_pieces; the kernels skip the
+# empty nodes), so an exposure with few events costs what it did.
+_K_SPLIT = 16
 _S_MIN, _S_MAX = 8, 256                           # count samples per exposure
 _E_SPOT = 4                                       # changes bisected per spot
 _N_BISECT = {mx.float64: 30, mx.float32: 16}
@@ -472,18 +479,20 @@ def _contact_events(tt, per, a, b, r, k, h, ew):
 
 
 def _exposure_pieces(tt, exp_time, events):
-    """[t - e/2, t + e/2] split at the nearest _K_SPLIT events inside it:
-    the pieces' midpoints and half-widths, a trailing axis of
-    _K_SPLIT + 1 (empty pieces have half-width 0)."""
+    """[t - e/2, t + e/2] split at the earliest _K_SPLIT events inside it
+    (every one, but for a crowd): the pieces' midpoints and half-widths, a
+    trailing axis of one more than the split points, _K_SPLIT or the
+    event slots if fewer (empty pieces have half-width 0)."""
     half = 0.5 * exp_time
     t1, t2 = tt - half, tt + half
     inside = (events > t1[..., None]) & (events < t2[..., None])
     cand = mx.where(inside, events, mx.inf)
+    ks = min(_K_SPLIT, events.shape[-1])
     # sorted by argsort and gathered: the event times carry gradients
-    order = mx.stop_gradient(mx.argsort(cand, axis=-1))[..., :_K_SPLIT]
+    order = mx.stop_gradient(mx.argsort(cand, axis=-1))[..., :ks]
     key = mx.take_along_axis(cand, order, axis=-1)
     edges = [t1] + [mx.where(mx.isinf(key[..., j]), t2, key[..., j])
-                    for j in range(_K_SPLIT)] + [t2]
+                    for j in range(ks)] + [t2]
     for i in range(1, len(edges)):
         edges[i] = mx.maximum(edges[i], edges[i - 1])
     lo, hi = mx.stack(edges[:-1], axis=-1), mx.stack(edges[1:], axis=-1)
@@ -504,8 +513,8 @@ def _piece_nodes(mid, hw, exp_time, n_gl, dt):
 
 def _exposure_nodes(tt, exp_time, events, n_gl, dt):
     """Gauss-Legendre nodes and weights over [t - e/2, t + e/2] split at
-    the nearest _K_SPLIT events inside it: (times, weights), a trailing
-    axis of (_K_SPLIT + 1) * n_gl, weights summing to 1."""
+    its events (_exposure_pieces): (times, weights), a trailing axis of
+    n_gl per piece, weights summing to 1."""
     T, W = _piece_nodes(*_exposure_pieces(tt, exp_time, events), exp_time, n_gl, dt)
     return T, W / mx.sum(W, axis=-1, keepdims=True)
 
@@ -584,7 +593,7 @@ def _tau_graph(tt, ts, period, a, b, r, prot, istar, lam, spots4, w2d, law,
 
 def _active_pieces(mid, hw, off, mask, exp_time, n_gl, node_cols, params, spots4, k, h, ew):
     """sum_j W_j B(T_j) per exposure over the nodes of its non-empty pieces
-    only: most of an exposure's _K_SPLIT + 1 pieces (mid, hw) are empty,
+    only: most of an exposure's pieces (mid, hw) are empty,
     and gathering the rest before laying out their n_gl nodes saves the
     empty pieces' nodes, orbit, rotation and columns (and the gradient's
     graph over them). Each set's active pieces are gathered to a common

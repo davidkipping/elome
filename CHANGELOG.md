@@ -3,6 +3,26 @@
 All notable changes to Elómë. Versioning: semantic-ish (MAJOR.MINOR.PATCH);
 every release is tagged `vX.Y.Z` in git.
 
+## [0.26.4] — 2026-12-14
+
+### Fixed
+- **Spot crossings with more than six events in one exposure.** The
+  contact rule split each exposure at its earliest six events. A group
+  of spots smaller than the planet, crossed within one 30-minute
+  exposure, gives a dozen, and the rest were integrated across: up to
+  5.5e-6 off at `n_gl = 9`. An exposure now splits at every event inside
+  it, up to sixteen. Only the pieces that exist are evaluated, so an
+  exposure with few events costs what it did. On a test set of 24 spot
+  groups, the median error at `n_gl = 9` fell from 3e-7 to 8e-9. The
+  worst exposure left is 9e-7, a high-contrast crossing that converges
+  with `n_gl` (6e-10 at 40), so no kink is missing. Sampling
+  each exposure 256 times changed nothing measurable there, so the event
+  search itself misses nothing that matters.
+- `TransitModel`'s blocking estimate for oblate secondary eclipses under
+  the contact rule now counts the nine pieces of a planet beyond the
+  two-crossing domain. That affects only memory: a call was sometimes
+  compiled whole where it should have run in blocks.
+
 ## [0.26.3] — 2026-12-14
 
 ### Fixed

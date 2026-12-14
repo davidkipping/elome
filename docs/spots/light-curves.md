@@ -125,12 +125,16 @@ The star turns between transits, so these differ from transit to
 transit. The contact rule ({doc}`../guides/exposures`) finds them
 exposure by exposure: it samples how many corners the planet makes with
 each spot's visible rim across the exposure, bisects every change, and
-splits the exposure at these events and the planet's limb contacts, up
-to six split points in all, integrating each piece by Gauss–Legendre. The sampling step is a
+splits the exposure at every one of these events and the planet's limb
+contacts (up to sixteen split points), integrating each piece by
+Gauss–Legendre. A group of spots smaller than the planet, crossed within
+one long exposure, can put a dozen events in it. The sampling step is a
 quarter of the time the planet takes to move by its own radius, between
 8 and 256 samples per exposure, so a pair of events closer than that,
-such as a brief graze, can be missed; its effect on the exposure is
-equally brief. The split points carry their derivatives in every
+such as a brief graze, can be missed. The overlap of a graze grows only
+as the 3/2 power of its depth, so a missed one costs about the fourth
+power of its duration; on grouped spots crossed in 30-minute exposures,
+sampling at 256 per exposure changed nothing measurable. The split points carry their derivatives in every
 parameter, so the gradient of `light_curve_mx` is that of the quadrature
 it evaluates.
 

@@ -1821,8 +1821,10 @@ class TransitModel:
                 compile_blocks=blocks, use_metal=use_metal,
                 exp_time=exp_time, mode=mode, n_gl=n_gl))
         whole = mx.compile(raw)
-        nodes = 5 * n_gl if contact else 1
         large = bool(self._large)
+        # a large outline's exposures split at all its kinks (oblate_tau._K_LARGE)
+        nodes = ((oblate_tau._K_LARGE if large else oblate_tau._K_SPLIT) + 1) * n_gl \
+            if contact else 1
 
         def fn(tt, t0, *rest):
             # as _oblate_fn's: a call larger than one block runs uncompiled
