@@ -2226,23 +2226,90 @@ def flux_dev_from_tau_oblate_kernel(tau2d, per_c, a_c, b_c, r_c, f_c, th_c,
 # orbits are the contact kernel's (a locked planet's outline at each phase).
 
 _OB_LG_KINK_FN = r"""
-inline int ob_lg_count(float phi, ORB_ARGS, float A, float B, float cth,
-                       float sth) {
+// float-float arithmetic (error-free sums; products by fma)
+inline float2 ob_ff_sum(float a, float b) {
+    float s = a + b, bb = s - a;
+    return float2(s, (a - (s - bb)) + (b - bb));
+}
+inline float2 ob_ff_prod(float a, float b) {
+    float p = a * b;
+    return float2(p, fma(a, b, -p));
+}
+inline float2 ob_ff_add(float2 x, float2 y) {
+    float2 s = ob_ff_sum(x.x, y.x);
+    return ob_ff_sum(s.x, s.y + (x.y + y.y));
+}
+inline float2 ob_ff_mul(float2 x, float2 y) {
+    float2 p = ob_ff_prod(x.x, y.x);
+    return ob_ff_sum(p.x, p.y + (x.x * y.y + x.y * y.x));
+}
+inline float2 ob_ff_sc(float2 x, float k) {
+    float2 p = ob_ff_prod(x.x, k);
+    return ob_ff_sum(p.x, p.y + x.y * k);
+}
+
+// oblate_tau._crossings: the outline's limb crossings in closed form, and
+// the limb quartic's discriminant
+inline int ob_lg_cross(float x0, float y0, float A, float B, thread float *Dout) {
+    float c0 = x0 * x0 + y0 * y0 + 0.5f * (A * A + B * B) - 1.0f;
+    float al = A * x0, S2 = 0.25f * (A * A - B * B);
+    float qa = c0 - 2.0f * al + 2.0f * S2, qe = c0 + 2.0f * al + 2.0f * S2;
+    float qb = 4.0f * (B * y0), qc = 2.0f * c0 - 12.0f * S2;
+    float2 A_ = float2(qa, 0.0f), C_ = float2(qc, 0.0f), E_ = float2(qe, 0.0f);
+    float2 s = ob_ff_sum(qa, qe), p = ob_ff_prod(qa, qe);
+    float2 Bq = ob_ff_prod(qb, qb), c2 = ob_ff_prod(qc, qc);
+    float2 cs = ob_ff_mul(C_, s), cp = ob_ff_mul(C_, p);
+    float2 K1 = ob_ff_add(ob_ff_add(ob_ff_sc(ob_ff_mul(p, p), -192.0f),
+                                    ob_ff_sc(ob_ff_mul(cp, s), 144.0f)),
+                          ob_ff_add(ob_ff_sc(ob_ff_mul(c2, p), -80.0f),
+                                    ob_ff_sc(ob_ff_mul(c2, cs), -4.0f)));
+    float2 K2 = ob_ff_add(ob_ff_add(ob_ff_sc(ob_ff_mul(s, s), -27.0f), ob_ff_sc(p, 48.0f)),
+                          ob_ff_add(ob_ff_sc(cs, 18.0f), c2));
+    float2 t = ob_ff_add(ob_ff_sc(p, 4.0f), ob_ff_sc(c2, -1.0f));
+    float2 inner = ob_ff_add(K1, ob_ff_mul(ob_ff_add(K2, ob_ff_sc(Bq, -4.0f)), Bq));
+    float2 D = ob_ff_add(ob_ff_sc(ob_ff_mul(p, ob_ff_mul(t, t)), 16.0f), ob_ff_mul(inner, Bq));
+    float2 P = ob_ff_add(ob_ff_sc(ob_ff_mul(A_, C_), 8.0f), ob_ff_sc(Bq, -3.0f));
+    float2 a2 = ob_ff_mul(A_, A_);
+    float2 D0 = ob_ff_add(ob_ff_add(ob_ff_sc(ob_ff_mul(ob_ff_mul(a2, A_), E_), 64.0f),
+                                    ob_ff_sc(ob_ff_mul(a2, c2), -16.0f)),
+                          ob_ff_add(ob_ff_sc(ob_ff_mul(ob_ff_mul(A_, Bq), C_), 16.0f),
+                                    ob_ff_add(ob_ff_sc(ob_ff_mul(a2, Bq), -16.0f),
+                                              ob_ff_sc(ob_ff_mul(Bq, Bq), -3.0f))));
+    float Dv = D.x + D.y, Pv = P.x + P.y, D0v = D0.x + D0.y;
+    *Dout = Dv;
+    float R = metal::precise::sqrt(x0 * x0 + y0 * y0);
+    if (R + A < 1.0f || R - A > 1.0f || R + 1.0f < B) return 0;
+    return (Dv < 0.0f) ? 2 : ((Pv < 0.0f && D0v < 0.0f) ? 4 : 0);
+}
+
+// oblate_tau._count: crossings at orbital phase phi (none on the far side)
+inline int ob_lg_at(float phi, ORB_ARGS, float A, float B, float cth,
+                    float sth, thread float *D) {
     float X, Y, dXp, dYp, dXt[NTH], dYt[NTH];
     bool front;
     ORB_XYD
     ORB_SHAPE
-    if (!front) return 0;
     float x0 = X * cth + Y * sth, y0 = -X * sth + Y * cth;
-    float tmp[4];
-    // never a circle (the quartic's leading coefficient): f >= f_sw
-    return ob_lg_limb(x0, y0, A, min(B, A * (1.0f - OB_FSW)), tmp);
+    // never a circle: f >= f_sw
+    int n = ob_lg_cross(x0, y0, A, min(B, A * (1.0f - OB_FSW)), D);
+    return front ? n : 0;
 }
 """
 
+# One thread per chain and coarse gap (oblate_tau._large_kinks, written for
+# a thread): the gap's _N_SAMPLE-grid neighbours decide whether it is
+# refined, depth first, in _N_FINE-way steps to _N_LEVELS levels; along the
+# samples in order, each change of the count is searched for its changes in
+# turn (8-way sections: the first change, as the graph's), and each extremum
+# of Delta near enough zero is refined by golden section, its brackets
+# searched the same way. Kinks go to the gap's KPG slots; the caller sorts
+# and merges them.
 _OB_LG_KINK_SRC = """
-    uint y = thread_position_in_grid.x;
-    if (y >= (uint)nchain) return;
+    uint g = thread_position_in_grid.x;
+    uint y = thread_position_in_grid.y;
+    if (y >= (uint)nchain || g >= (uint)NGAP) return;
+    uint obase = (y * (uint)NGAP + g) * (uint)KPG;
+    for (int q = 0; q < KPG; ++q) out[obase + (uint)q] = INFINITY;
     float av = ain[y];
 ORB_LOAD
     float r = rin[y], fl = fin[y], th = thin[y];
@@ -2250,35 +2317,148 @@ ORB_LOAD
     float sqf = metal::precise::sqrt(1.0f - max(fl, OB_FSW));
     float A = r / sqf, B = r * sqf;
     float lo = st[2u * y], hi = st[2u * y + 1u];
-    float pad = 0.02f * (hi - lo) + 1e-6f;
+    float pad = 0.02f * (hi - lo) + 1e-9f;
     lo -= pad; hi += pad;
-    float ev[NKINK];
-    int nk = 0;
-    int prev = ob_lg_count(lo, ORB_PASS, A, B, cth, sth);
-    float pprev = lo;
-    for (int s = 1; s < NSAMPLE; ++s) {
-        float ph = lo + (hi - lo) * (float)s / (float)(NSAMPLE - 1);
-        int c = ob_lg_count(ph, ORB_PASS, A, B, cth, sth);
-        if (c != prev && nk < NKINK) {
-            float a = pprev, b = ph;
-            for (int it = 0; it < NBISECT; ++it) {
-                float m = 0.5f * (a + b);
-                if (ob_lg_count(m, ORB_PASS, A, B, cth, sth) == prev) a = m;
-                else b = m;
-            }
-            ev[nk++] = 0.5f * (a + b);
-        }
-        prev = c; pprev = ph;
+    float span = hi - lo, tol = KTOL * span;
+    int nk = 0, next = 0;
+    float Dt;
+
+    // the coarse samples g-1 .. g+2
+    float cp[4], cD[4];
+    int cc[4];
+    for (int q = 0; q < 4; ++q) {
+        int jj = clamp((int)g - 1 + q, 0, NGAP);
+        cp[q] = (jj == NGAP) ? hi : lo + span * (float)jj / (float)NGAP;
+        cc[q] = ob_lg_at(cp[q], ORB_PASS, A, B, cth, sth, &Dt);
+        cD[q] = Dt;
     }
-    for (int q = 0; q < NKINK; ++q)
-        out[(uint)NKINK * y + (uint)q] = (q < nk) ? ev[q] : INFINITY;
+    bool chg[3];
+    for (int q = 0; q < 3; ++q) {
+        int jj = (int)g - 1 + q;
+        chg[q] = jj >= 0 && jj < NGAP
+                 && (cc[q] != cc[q + 1] || (cD[q] > 0.0f) != (cD[q + 1] > 0.0f));
+    }
+
+    // the stream of samples: (p, c, D) of the last two
+    float sp0 = 0.0f, sD0 = 0.0f, sp1 = cp[1], sD1 = cD[1];
+    int sc0 = 0, sc1 = cc[1], ns = 1;
+    if (g > 0) { sp0 = cp[0]; sD0 = cD[0]; sc0 = cc[0]; ns = 2; }
+
+    // level arrays for the depth-first refinement
+    float lp[NLEV][NFINE + 1], lD[NLEV][NFINE + 1];
+    int lc[NLEV][NFINE + 1], idx[NLEV];
+    int level = -1;
+    bool refine = chg[0] || chg[1] || chg[2];
+    bool done = false;
+    float np_ = cp[2], nD = cD[2];
+    int nc = cc[2];
+    if (refine) {
+        level = 0;
+        for (int k = 0; k <= NFINE; ++k) {
+            float pk = (k == NFINE) ? cp[2] : cp[1] + (cp[2] - cp[1]) * (float)k / (float)NFINE;
+            lp[0][k] = pk;
+            lc[0][k] = ob_lg_at(pk, ORB_PASS, A, B, cth, sth, &Dt);
+            lD[0][k] = Dt;
+        }
+        idx[0] = 0;
+    }
+    while (!done) {
+        // the next sample along the gap
+        if (level < 0) {
+            if (refine) break;                 // its samples are all out
+            done = true;                       // the gap's right end, as is
+        } else {
+            int i = idx[level];
+            if (i >= NFINE) {
+                --level;
+                if (level >= 0) ++idx[level];
+                continue;
+            }
+            bool act = false;
+            for (int q = max(i - 1, 0); q <= min(i + 1, NFINE - 1); ++q)
+                act = act || lc[level][q] != lc[level][q + 1]
+                      || (lD[level][q] > 0.0f) != (lD[level][q + 1] > 0.0f);
+            if (act && level + 1 < NLEV) {
+                float pa = lp[level][i], pb = lp[level][i + 1];
+                ++level;
+                for (int k = 0; k <= NFINE; ++k) {
+                    float pk = (k == 0) ? pa : ((k == NFINE) ? pb
+                               : pa + (pb - pa) * (float)k / (float)NFINE);
+                    lp[level][k] = pk;
+                    lc[level][k] = ob_lg_at(pk, ORB_PASS, A, B, cth, sth, &Dt);
+                    lD[level][k] = Dt;
+                }
+                idx[level] = 0;
+                continue;
+            }
+            np_ = lp[level][i + 1]; nc = lc[level][i + 1]; nD = lD[level][i + 1];
+            ++idx[level];
+        }
+        // brackets to search: the new gap, and an extremum's two sides
+        float bl[3], br[3];
+        int bcl[3], bcr[3], nb = 0;
+        if (nc != sc1) { bl[0] = sp1; br[0] = np_; bcl[0] = sc1; bcr[0] = nc; nb = 1; }
+        if (ns >= 2 && next < NEXT) {
+            float dl = sD1 - sD0, dr = nD - sD1;
+            float stp = max(fabs(dl), fabs(dr));
+            if (dl * dr <= 0.0f && stp > 0.0f && fabs(sD1) <= 2.0f * stp) {
+                ++next;
+                float sg = (dl >= 0.0f) ? 1.0f : -1.0f;
+                float a_ = sp0, b_ = np_;
+                const float gr = 0.6180339887f;
+                float x1 = b_ - gr * (b_ - a_), x2 = a_ + gr * (b_ - a_);
+                ob_lg_at(x1, ORB_PASS, A, B, cth, sth, &Dt); float f1 = sg * Dt;
+                ob_lg_at(x2, ORB_PASS, A, B, cth, sth, &Dt); float f2 = sg * Dt;
+                for (int it = 0; it < NGOLD; ++it) {
+                    if (f1 >= f2) {
+                        b_ = x2; x2 = x1; f2 = f1;
+                        x1 = b_ - gr * (b_ - a_);
+                        ob_lg_at(x1, ORB_PASS, A, B, cth, sth, &Dt); f1 = sg * Dt;
+                    } else {
+                        a_ = x1; x1 = x2; f1 = f2;
+                        x2 = a_ + gr * (b_ - a_);
+                        ob_lg_at(x2, ORB_PASS, A, B, cth, sth, &Dt); f2 = sg * Dt;
+                    }
+                }
+                float tm = 0.5f * (a_ + b_);
+                int ct = ob_lg_at(tm, ORB_PASS, A, B, cth, sth, &Dt);
+                if (ct != sc0) { bl[nb] = sp0; br[nb] = tm; bcl[nb] = sc0; bcr[nb] = ct; ++nb; }
+                if (ct != nc) { bl[nb] = tm; br[nb] = np_; bcl[nb] = ct; bcr[nb] = nc; ++nb; }
+            }
+        }
+        for (int q = 0; q < nb; ++q) {
+            float pl0 = bl[q], pr = br[q];
+            int cl = bcl[q], chi = bcr[q];
+            for (int rep = 0; rep < NREP && cl != chi && nk < KPG; ++rep) {
+                float a_ = pl0, b_ = pr;
+                for (int rd = 0; rd < NROUND; ++rd) {
+                    // 8-way sections: to the first point whose count is not cl
+                    float w = (b_ - a_) / 8.0f, na = b_ - w, nb_ = b_;
+                    for (int k = 1; k < 8; ++k) {
+                        float pk = a_ + w * (float)k;
+                        if (ob_lg_at(pk, ORB_PASS, A, B, cth, sth, &Dt) != cl) {
+                            na = a_ + w * (float)(k - 1); nb_ = pk; break;
+                        }
+                    }
+                    a_ = na; b_ = nb_;
+                }
+                out[obase + (uint)nk] = 0.5f * (a_ + b_);
+                ++nk;
+                pl0 = min(b_ + tol, pr);
+                cl = ob_lg_at(pl0, ORB_PASS, A, B, cth, sth, &Dt);
+            }
+        }
+        sp0 = sp1; sD0 = sD1; sc0 = sc1;
+        sp1 = np_; sD1 = nD; sc1 = nc;
+        ++ns;
+    }
 """
 
 
-def _lg_kink_kernel(law, orbit):
-    from .oblate_tau import _N_EVENTS, _N_SAMPLE
-    law = get_law(law)
-    key = ("obl-lg-kinks", law.definition, orbit)
+def _lg_kink_kernel(orbit):
+    from .oblate_tau import (_KINK_TOL, _N_FINE, _N_GOLD, _N_LEVELS, _N_REP,
+                             _N_SAMPLE)
+    key = ("obl-lg-kinks", orbit)
     if key not in M._kernels:
         plug = _OB_CONTACT_ORBITS[orbit]
 
@@ -2290,15 +2470,22 @@ def _lg_kink_kernel(law, orbit):
                       .replace("ORB_PASS", plug["pass_"])
                       .replace("ORB_XYD", plug["xyd"])
                       .replace("ORB_LOAD\n", plug["load"])
-                      .replace("NSAMPLE", str(_N_SAMPLE))
-                      .replace("NBISECT", "24")
-                      .replace("NKINK", str(_N_EVENTS))
+                      .replace("NGAP", str(_N_SAMPLE - 1))
+                      .replace("NLEV", str(_N_LEVELS[mx.float32]))
+                      .replace("NFINE", str(_N_FINE))
+                      .replace("NGOLD", str(_N_GOLD[mx.float32]))
+                      .replace("NREP", str(_N_REP))
+                      .replace("NROUND", str(_LG_ROUNDS))
+                      .replace("NEXT", str(_LG_NEXT))
+                      .replace("KPG", str(_LG_KPG))
+                      .replace("KTOL", _f(_KINK_TOL[mx.float32]))
                       .replace("NTH", str(plug["nth"]))
                       .replace("NORB_I", str(M.NORB))
                       .replace("NORB_C", f"{M.NORB}u"))
             for k, v in _OB_CONST.items():
                 src = src.replace(k, v)
-            for marker in ("ORB_", "NSAMPLE", "NBISECT", "NKINK", "NTH", "NORB"):
+            for marker in ("ORB_", "NGAP", "NLEV", "NFINE", "NGOLD", "NREP",
+                           "NROUND", "NEXT", "KPG", "KTOL", "NTH", "NORB"):
                 assert marker not in src, f"unexpanded {marker} in kink kernel"
             return src
         hdr = M._HEADER + M._phot_header()
@@ -2307,12 +2494,17 @@ def _lg_kink_kernel(law, orbit):
         hdr += M._subst(_OB_ORBIT_FN)
         if orbit.startswith("tri"):
             hdr += M._subst(_OB_TRI_FN)
-        hdr += _ob_header(law) + _lg_fn() + M._subst(fill(_OB_LG_KINK_FN))
+        hdr += M._subst(fill(_OB_LG_KINK_FN))
         M._kernels[key] = mx.fast.metal_kernel(
-            name=f"mp_olgkinks_{_law_tag(law)}_{orbit}",
+            name=f"mp_olgkinks_{orbit}",
             input_names=["ain"] + plug["inputs"] + ["rin", "fin", "thin", "st", "nchain"],
             output_names=["out"], header=hdr, source=M._subst(fill(_OB_LG_KINK_SRC)))
     return M._kernels[key]
+
+
+_LG_ROUNDS = 8          # 8-way section rounds: a fine gap to float32's resolution
+_LG_NEXT = 8            # extrema of Delta refined per gap
+_LG_KPG = 8             # kink slots per gap
 
 
 def large_kinks_kernel(a, b, r, f, theta, k=None, h=None, ci=None, consts=None,
@@ -2321,7 +2513,8 @@ def large_kinks_kernel(a, b, r, f, theta, k=None, h=None, ci=None, consts=None,
     _N_EVENTS) kink phases, sorted, +inf in unused slots; detached.
     Arguments as contact_offsets_oblate_kernel's."""
     from .exposure import contact_offsets
-    from .oblate_tau import _N_EVENTS, _tidal_bound, _tidal_g
+    from .oblate_tau import (_KINK_TOL, _N_SAMPLE, _merge_kinks, _tidal_bound,
+                             _tidal_g)
     a, b, r, f, theta = (mx.stop_gradient(v) for v in (a, b, r, f, theta))
     if not tidal:
         A = r / mx.sqrt(1.0 - f)
@@ -2347,11 +2540,14 @@ def large_kinks_kernel(a, b, r, f, theta, k=None, h=None, ci=None, consts=None,
         cA = M.contact_offsets_anchored_kernel(A, a, b, k, h, ci, consts=consts)
         cA = [cA[:, j] for j in range(4)]
     st = mx.stack([mx.broadcast_to(c, (n,)) for c in (cA[0], cA[3])], axis=1)
-    out = _lg_kink_kernel(law, orbit)(
+    ngap = _N_SAMPLE - 1
+    out = _lg_kink_kernel(orbit)(
         inputs=[a, mx.stop_gradient(shape), r, f, theta, st, n],
-        output_shapes=[(n, _N_EVENTS)], output_dtypes=[mx.float32],
-        grid=(n, 1, 1), threadgroup=(min(n, 64), 1, 1))[0]
-    return mx.stop_gradient(out)
+        output_shapes=[(n, ngap * _LG_KPG)], output_dtypes=[mx.float32],
+        grid=(ngap, n, 1), threadgroup=(ngap, 1, 1))[0]
+    span = 1.04 * (st[:, 1] - st[:, 0]) + 2e-9          # the kernel's padded window
+    kk = mx.sort(out, axis=-1)
+    return mx.stop_gradient(_merge_kinks(kk, (_KINK_TOL[mx.float32] * span)[:, None]))
 
 
 # ---------------------------------------------------------------------------

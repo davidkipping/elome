@@ -186,6 +186,60 @@ def test_the_compiled_event_search_is_the_eager_one(monkeypatch):
     assert np.abs(blocks - eager).max() < 2e-7
 
 
+def test_padded_event_samples_find_the_same_kinks(monkeypatch):
+    """Compiled, the event samples are padded to a quarter-octave count by
+    repeating the last, which no sign change can lie between: the light
+    curves are those of the unpadded count, bit for bit."""
+    from elome import moons_tau
+    ps = sets(HYB)
+    monkeypatch.setattr(moons_tau, "sample_count", lambda *a, **k: 37)
+    with mx.stream(mx.gpu):
+        assert moons_tau._sample_bucket(37, mx.float32) == 40
+        m = elome.TransitModel(ps[0], windows(ps[0], step=EXP), exp_time=EXP,
+                               integration="contact", n_gl=5, dtype=mx.float32)
+        padded = m.light_curves(ps)
+        monkeypatch.setattr(moons_tau, "_sample_bucket", lambda n, dtype: int(n))
+        unpadded = m.light_curves(ps)
+    assert np.array_equal(padded, unpadded)
+
+
+def test_the_compiled_stages_see_bucketed_shapes(monkeypatch):
+    """MLX keeps a compiled trace per input shape for good, with its
+    constants' buffers: shapes that followed the data (the lanes in reach,
+    a batch's sample count) added one per call, until a long fit ran into
+    Metal's limit on live allocations. Every frozen stage's lane count is
+    a power of two (or 1), its sample count on the quarter-octave ladder."""
+    from elome import moons_tau
+    seen = []
+    run = moons_tau._run
+
+    def spy(fn, *args):
+        leaves = []
+        for a in args:
+            moons_tau._spec(a, leaves)
+        seen.append((fn.__name__, [tuple(v.shape) for v in leaves]))
+        return run(fn, *args)
+
+    monkeypatch.setattr(moons_tau, "_run", spy)
+    rng = np.random.default_rng(5)
+    with mx.stream(mx.gpu):
+        for k in range(4):
+            ps = [system(HYB, moon_phase=float(rng.uniform(0.0, 360.0)),
+                         moon_a=float(rng.uniform(4.0, 8.0)),
+                         moon_per=float(rng.uniform(0.5, 1.2))) for _ in range(3 + 2 * k)]
+            m = elome.TransitModel(ps[0], windows(ps[0], step=EXP), exp_time=EXP,
+                                   integration="contact", n_gl=5, dtype=mx.float32)
+            m.light_curves(ps)
+    t_size = windows(ps[0], step=EXP).size
+    assert {name for name, _ in seen} == {"_reach_z", "_centres", "_changes", "_pick"}
+    for name, shapes in seen:
+        lead = {s[0] for s in shapes if s and s[1:] != (t_size,)}
+        assert all(d == 1 or (d >= 8 and d & (d - 1) == 0) for d in lead), (name, shapes)
+        if name == "_changes":
+            n = shapes[-1][1] - 1
+            assert n <= 8 or n % (1 << (n.bit_length() - 3)) == 0, shapes
+
+
 def test_supersampling_averages_the_instantaneous_curve():
     p = system()
     t = windows(p, step=EXP)

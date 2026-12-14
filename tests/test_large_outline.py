@@ -193,8 +193,8 @@ def flux(tau, b, r, law="hybrid5", dtype=mx.float64, **kw):
     return np.asarray(out, dtype=np.float64)
 
 
-def reference_curve(tau, law, r, f, theta, inc, e=0.0, w=math.pi / 2):
-    X, Y, front = OR.sky_position(tau, P, A_RS, inc, e, w)
+def reference_curve(tau, law, r, f, theta, inc, e=0.0, w=math.pi / 2, a=A_RS):
+    X, Y, front = OR.sky_position(tau, P, a, inc, e, w)
     x0 = X * math.cos(theta) + Y * math.sin(theta)
     y0 = -X * math.sin(theta) + Y * math.cos(theta)
     A = r / math.sqrt(1 - f)
@@ -326,6 +326,143 @@ def test_exposures_match_the_reference(r, f, theta, b):
     kw = dict(f=f, theta=theta, exp_time=EXP, integration="contact")
     assert np.abs(flux(tau, b, r, n_gl=20, **kw) - ref).max() < 1e-9
     assert np.abs(flux(tau, b, r, n_gl=5, **kw) - ref).max() < 1e-6
+
+
+# ---------------------------------------------------------------------------
+# the closed-form crossing count, and kinks a sampling would step over
+# ---------------------------------------------------------------------------
+
+def _ref_counts(x0, y0, A, B, n=4096):
+    """Limb crossings of each outline, from the sign changes of |P|^2 - 1 on
+    a ring of n ellipse angles (numpy), and whether that is clear-cut: no
+    sample nearer zero than three steps but the few around each crossing."""
+    psi = np.linspace(0, 2 * np.pi, n, endpoint=False)
+    g = (x0[:, None] + A[:, None] * np.cos(psi)) ** 2 \
+        + (y0[:, None] + B[:, None] * np.sin(psi)) ** 2 - 1.0
+    g1 = np.roll(g, -1, axis=1)
+    cnt = np.sum(np.sign(g) != np.sign(g1), axis=1)
+    clear = (np.abs(g) > 3 * np.abs(g1 - g)).sum(axis=1) >= n - 8 * cnt - 4
+    return cnt, clear
+
+
+def test_crossing_count_matches_a_dense_ring():
+    """oblate_tau._crossings, the closed form (float-float in float32),
+    against a dense ring on random outlines, half of them near the limb,
+    flattenings down to float32's spherical switch."""
+    rng = np.random.default_rng(5)
+    N = 4000
+    A = np.exp(rng.uniform(np.log(0.05), np.log(8.0), N))
+    B = A * (1 - np.exp(rng.uniform(np.log(1e-5), np.log(0.95), N)))
+    R = np.where(rng.uniform(size=N) < 0.5,
+                 np.abs(1 + rng.choice([-1, 1], N) * A + rng.normal(0, 0.05, N) * A),
+                 rng.uniform(0, 1, N) * (1 + A))
+    ang = rng.uniform(0, 2 * np.pi, N)
+    x0, y0 = R * np.cos(ang), R * np.sin(ang)
+    ref, clear = _ref_counts(x0, y0, A, B)
+    assert clear.sum() > N // 3 and set(ref[clear]) == {0, 2, 4}
+    for dt, st in ((mx.float64, mx.cpu), (mx.float32, mx.gpu)):
+        with mx.stream(st):
+            n, _ = OT._crossings(*(mx.array(v, dtype=dt) for v in (x0, y0, A, B)), dt)
+            n = np.asarray(n)
+        assert (n[clear] == ref[clear]).all(), dt
+
+
+def test_float_float_sums_stay_exact_when_compiled():
+    """The float32 count's invariants rest on error-free sums: a compiled
+    or fused graph must not simplify them away."""
+    a = mx.array([1.0, 1e4, 3.0], dtype=mx.float32)
+    b = mx.array([1e-8, 1.2345e-3, 1.0 / 3.0], dtype=mx.float32)
+    exact = (np.asarray(a, np.float64) + np.asarray(b, np.float64)) \
+        - np.asarray(a + b, np.float64)
+    with mx.stream(mx.gpu):
+        for fn in (OT._two_sum, mx.compile(OT._two_sum)):
+            err = np.asarray(fn(a, b)[1], np.float64)
+            assert np.array_equal(err, exact)
+
+
+def _ref_kinks_at(a, b, r, f, theta, n=20001):
+    """Where the crossing count changes across the event: a dense scan of
+    _ref_counts, each change bisected on a finer ring (numpy)."""
+    A = r / math.sqrt(1 - f)
+    half = math.asin(min(1.0, (1 + A) / a)) + 0.02
+
+    def counts(phi, m):
+        X, Y = a * np.sin(phi), -b * np.cos(phi)
+        x0 = X * math.cos(theta) + Y * math.sin(theta)
+        y0 = -X * math.sin(theta) + Y * math.cos(theta)
+        return _ref_counts(x0, y0, np.full(phi.shape, A), np.full(phi.shape, A * (1 - f)), m)[0]
+    phis = np.linspace(-half, half, n)
+    cnt = np.concatenate([counts(phis[i:i + 1000], 4001) for i in range(0, n, 1000)])
+    ref = []
+    for i in np.nonzero(cnt[1:] != cnt[:-1])[0]:
+        lo, hi = phis[i], phis[i + 1]
+        c0 = counts(np.array([lo]), 20001)[0]
+        for _ in range(40):
+            mid = 0.5 * (lo + hi)
+            lo, hi = (mid, hi) if counts(np.array([mid]), 20001)[0] == c0 else (lo, mid)
+        ref.append(0.5 * (lo + hi))
+    ref = np.array(ref)
+    return ref[np.concatenate([[True], np.diff(ref) > 1e-6])] if len(ref) else ref
+
+
+HARD_KINKS = {   # (a, b, r, f, theta)
+    "narrow": (18.683, 0.51, 0.548, 0.678, 1.798),          # 4 crossings for 5e-5 d
+    "symmetric": (5.0, 0.0, 0.5, 0.5, 0.5 * math.pi),       # four crossings to none
+    "near-symmetric": (5.0, 1e-3, 0.5, 0.5, 0.5 * math.pi), # kinks 6e-5 d apart
+    "cluster": (17.548, 0.003, 3.312, 0.659, 0.002),
+    "inner-tangency": (15.3971, 0.5127, 0.3958, 0.4613, 0.7674),
+}
+
+
+@pytest.mark.parametrize("finder", ["graph64", "graph32", "kernel"])
+@pytest.mark.parametrize("case", list(HARD_KINKS), ids=list(HARD_KINKS))
+def test_kinks_between_samples(case, finder):
+    """Kinks closer together than any fixed sampling resolves: a brief
+    stretch of four crossings (a hump of the discriminant just above zero),
+    the symmetric transit's double tangencies and their near-symmetric
+    clusters, and a tangency where float32's plain discriminant flickered."""
+    if finder == "kernel" and not GPU:
+        pytest.skip("needs Metal")
+    a, b, r, f, theta = HARD_KINKS[case]
+    ref = _ref_kinks_at(a, b, r, f, theta)
+    dt = mx.float64 if finder == "graph64" else mx.float32
+    with mx.stream(mx.cpu if dt == mx.float64 else mx.gpu):
+        v = [mx.array([x], dtype=dt) for x in (a, b, r, f, theta)]
+        if finder == "kernel":
+            from elome import metal_oblate as MO
+            got = MO.large_kinks_kernel(*v)
+        else:
+            got = OT._large_kinks(*v)
+        got = np.asarray(got, np.float64)[0]
+    got = got[np.isfinite(got)]
+    assert len(ref) >= 4 and len(got) == len(ref), (got, ref)
+    assert np.abs(got - ref).max() < (2e-6 if dt == mx.float64 else 2e-5)
+
+
+def test_exposures_across_a_brief_stretch_of_four_crossings():
+    """The contact rule across HARD_KINKS["narrow"], against Gauss-Legendre
+    on the oracle split at the independently found kinks (40 nodes a
+    piece, where 20 leave 2e-9): unsplit, the stretch cost 1.6e-4."""
+    a, b, r, f, theta = HARD_KINKS["narrow"]
+    kt = _ref_kinks_at(a, b, r, f, theta) * P / (2 * math.pi)
+    tau = kt[1] + np.linspace(-1.5, 1.5, 13) * EXP
+    inc = math.acos(b / a)
+    xg, wg = np.polynomial.legendre.leggauss(40)
+    ref = []
+    for t in tau:
+        lo, hi = t - 0.5 * EXP, t + 0.5 * EXP
+        edges = [lo] + [k for k in kt if lo < k < hi] + [hi]
+        tot = 0.0
+        for e0, e1 in zip(edges[:-1], edges[1:]):
+            xs = 0.5 * (e0 + e1) + 0.5 * (e1 - e0) * xg
+            tot += 0.5 * (e1 - e0) * wg @ reference_curve(xs, "hybrid5", r, f, theta, inc, a=a)
+        ref.append(tot / EXP)
+    with mx.stream(mx.cpu):
+        got = np.asarray(el.flux_dev_from_tau(
+            F64(tau), P, a, b, r, f=f, theta=theta, limb_dark="hybrid5", u=W["hybrid5"],
+            exp_time=EXP, integration="contact", n_gl=40))
+    assert np.abs(np.array(ref)).max() > 0.05
+    assert np.abs(got - np.array(ref)).max() < 1e-9
 
 
 # ---------------------------------------------------------------------------

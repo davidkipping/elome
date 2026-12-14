@@ -96,7 +96,7 @@ import numpy as np
 from . import metal as M
 from .dtypes import fp64_on_cpu
 from .hybrid import HybridLaw, combine_cols, get_law
-from .oblate import (_F_SW, _check_domain, _large_outline, _limb_candidates, axes,
+from .oblate import (_F_SW, _check_domain, _large_outline, axes,
                      principal_frame, shape_cols_oblate)
 from .trig import sincos
 
@@ -115,12 +115,19 @@ _TIDAL_G_RANGE = (-0.09, 0.6)   # q (1 + 3 q)(1 - q) on its monotonic branch
 _TIDAL_OFFSET_MAX = 0.1         # the offset over the periastron distance
 # an outline beyond the two-crossing domain (shape_cols_oblate's general
 # form): the contact rule splits at its kinks, where its limb-crossing
-# count changes, sampled and refined as a ring's are (rings_tau)
-_N_SAMPLE = 48                  # count samples per window
+# count changes (_large_kinks)
+_N_SAMPLE = 64                  # count samples per window
+_N_LEVELS = {mx.float64: 4, mx.float32: 3}     # rounds of finer samples
+_N_FINE = 16                    # each refined gap's subdivisions
+_N_ACTIVE = 24                  # gaps refined per round
+_N_EXT = 8                      # extrema of Delta refined
+_N_GOLD = {mx.float64: 48, mx.float32: 24}     # golden-section steps
+_N_REP = 3                      # changes searched per bracket
+_KINK_TOL = {mx.float64: 1e-7, mx.float32: 1e-5}   # kinks merged, of the window
 _N_EVENTS = 8                   # kinks kept
 _N_SECT = 32                    # sections per refinement round
-# rounds: a bracket of window / _N_SAMPLE to ~1e-11 (fp64), ~1e-7 (fp32)
-# of its width, far inside a quadrature node's spacing
+# rounds: a bracket of a gap to ~1e-11 (fp64), ~1e-7 (fp32) of its width,
+# far inside a quadrature node's spacing
 _N_ROUNDS = {mx.float64: 6, mx.float32: 4}
 _K_SPLIT = 4                    # split points per exposure
 
@@ -555,10 +562,135 @@ def _contact_offsets_oblate(a, b, r, f, theta, k=None, h=None, ci=None,
 # missed -- a brief 2 -> 4 -> 2 episode, whose effect on an exposure
 # average is correspondingly small.
 
-def _count(phi, a, b, ecc, r, f, cth, sth, dt, tidal=None):
-    """Limb crossings of the planet's outline at orbital phase phi (0 at
-    mid-transit, on the near side; 0 crossings on the far side);
-    ``tidal`` as _q_and_slope's."""
+# --------------------------------------------------------------------------
+# an outline beyond the two-crossing domain: the contact rule's kinks
+# --------------------------------------------------------------------------
+#
+# The outline P(phi) = (x0 + A cos phi, y0 + B sin phi) crosses the limb
+# where |P|^2 = 1, a quartic in u = tan(phi / 2):
+#     qa u^4 + qb u^3 + qc u^2 + qb u + qe = 0,
+# qa, qe = c0 -+ 2 A x0 + 2 S2, qb = 4 B y0, qc = 2 c0 - 12 S2, with
+# c0 = x0^2 + y0^2 + (A^2 + B^2)/2 - 1 and S2 = (A^2 - B^2)/4 (a crossing
+# at phi = pi is its root at infinity). Its real roots are the crossings,
+# counted in closed form by its discriminant Delta and two invariants:
+# Delta < 0, two; Delta > 0 with P < 0 and D0 < 0, four; otherwise none.
+# With s = qa + qe, p = qa qe and Bq = qb^2,
+#     Delta = 16 p (4 p - qc^2)^2 + K1 Bq + K2 Bq^2 - 4 Bq^3,
+#     K1 = -192 p^2 + 144 qc p s - 80 qc^2 p - 4 qc^3 s,
+#     K2 = -27 s^2 + 48 p + 18 qc s + qc^2,
+#     P = 8 qa qc - 3 Bq,
+#     D0 = 64 qa^3 qe - 16 qa^2 qc^2 + 16 qa Bq qc - 16 qa^2 Bq - 3 Bq^2.
+# Delta is a small difference of large terms near a tangency: in float32
+# the invariants are evaluated in float-float arithmetic from the float32
+# coefficients (whose own rounding moves the planet by ~eps, and a kink by
+# ~eps of the event), where plain float32 would flicker between counts
+# over ~1e-3 of the event.
+#
+# The count changes at a tangency, where Delta crosses zero -- or touches
+# it, at a double tangency of a symmetric transit, four crossings to none.
+# A stretch of four crossings briefer than the sampling is a hump of Delta
+# just above zero, as wide as the geometry, not the stretch; missing it
+# costs ~ the square root of its width (5e-5 d: 1.6e-4), so no fixed
+# sampling suffices. The search: _N_SAMPLE samples; then _N_LEVELS rounds
+# in which up to _N_ACTIVE gaps with a change of the count or of Delta's
+# sign, and their neighbours, get _N_FINE - 1 samples each (the clusters
+# of kinks near a symmetric transit); then up to _N_EXT extrema of Delta
+# near enough zero to hide a stretch are refined (golden section) and
+# added. Each gap whose count changes is searched for its first change,
+# again from one _KINK_TOL past each kink found (a double tangency's count
+# is decided only to ~sqrt(eps) of it), and kinks closer than _KINK_TOL
+# are merged.
+
+def _two_sum(a, b):
+    s = a + b
+    bb = s - a
+    return s, (a - (s - bb)) + (b - bb)
+
+
+def _split(a):
+    c = 4097.0 * a                                 # 2^12 + 1: float32's halves
+    hi = c - (c - a)
+    return hi, a - hi
+
+
+def _two_prod(a, b):
+    p = a * b
+    (ah, al), (bh, bl) = _split(a), _split(b)
+    return p, ((ah * bh - p) + ah * bl + al * bh) + al * bl
+
+
+def _ff(x):
+    return x, 0.0 * x
+
+
+def _ff_add(x, y):
+    s, e = _two_sum(x[0], y[0])
+    return _two_sum(s, e + (x[1] + y[1]))
+
+
+def _ff_mul(x, y):
+    p, e = _two_prod(x[0], y[0])
+    return _two_sum(p, e + (x[0] * y[1] + x[1] * y[0]))
+
+
+def _ff_scale(x, k):
+    """x times a small integer k (exact in float32)."""
+    p, e = _two_prod(x[0], k + 0.0 * x[0])
+    return _two_sum(p, e + x[1] * k)
+
+
+def _crossing_invariants(qa, qb, qc, qe, dt):
+    """(Delta, P, D0) of the limb quartic; float-float in float32, whose
+    high parts are returned."""
+    if dt == mx.float64:
+        s, p, Bq, c2 = qa + qe, qa * qe, qb * qb, qc * qc
+        K1 = -192.0 * p * p + 144.0 * qc * p * s - 80.0 * c2 * p - 4.0 * c2 * qc * s
+        K2 = -27.0 * s * s + 48.0 * p + 18.0 * qc * s + c2
+        t = 4.0 * p - c2
+        D = 16.0 * p * t * t + (K1 + (K2 - 4.0 * Bq) * Bq) * Bq
+        P = 8.0 * qa * qc - 3.0 * Bq
+        a2 = qa * qa
+        D0 = 64.0 * a2 * qa * qe - 16.0 * a2 * c2 + 16.0 * qa * Bq * qc - 16.0 * a2 * Bq \
+            - 3.0 * Bq * Bq
+        return D, P, D0
+    A_, B_, C_, E_ = (_ff(v) for v in (qa, qb, qc, qe))
+    add, mul, sc = _ff_add, _ff_mul, _ff_scale
+    s, p = _two_sum(qa, qe), _two_prod(qa, qe)
+    Bq, c2 = _two_prod(qb, qb), _two_prod(qc, qc)
+    cs, cp = mul(C_, s), mul(C_, p)
+    K1 = add(add(sc(mul(p, p), -192.0), sc(mul(cp, s), 144.0)),
+             add(sc(mul(c2, p), -80.0), sc(mul(c2, cs), -4.0)))
+    K2 = add(add(sc(mul(s, s), -27.0), sc(p, 48.0)), add(sc(cs, 18.0), c2))
+    t = add(sc(p, 4.0), sc(c2, -1.0))
+    inner = add(K1, mul(add(K2, sc(Bq, -4.0)), Bq))
+    D = add(sc(mul(p, mul(t, t)), 16.0), mul(inner, Bq))
+    P = add(sc(mul(A_, C_), 8.0), sc(Bq, -3.0))
+    a2 = mul(A_, A_)
+    D0 = add(add(sc(mul(mul(a2, A_), E_), 64.0), sc(mul(a2, c2), -16.0)),
+             add(sc(mul(mul(A_, Bq), C_), 16.0),
+                 add(sc(mul(a2, Bq), -16.0), sc(mul(Bq, Bq), -3.0))))
+    return D[0] + D[1], P[0] + P[1], D0[0] + D0[1]
+
+
+def _crossings(x0, y0, A, B, dt):
+    """(limb crossings of the outline, Delta): the closed-form count above,
+    exact away from tangencies (and 0 for an outline wholly inside or
+    outside the star, or covering it)."""
+    c0 = x0 * x0 + y0 * y0 + 0.5 * (A * A + B * B) - 1.0
+    al, S2 = A * x0, 0.25 * (A * A - B * B)
+    qa, qe = c0 - 2.0 * al + 2.0 * S2, c0 + 2.0 * al + 2.0 * S2
+    qb, qc = 4.0 * (B * y0), 2.0 * c0 - 12.0 * S2
+    D, P, D0 = _crossing_invariants(qa, qb, qc, qe, dt)
+    n = mx.where(D < 0, 2, mx.where((P < 0) & (D0 < 0), 4, 0))
+    R = mx.sqrt(x0 * x0 + y0 * y0)
+    none = (R + A < 1.0) | (R - A > 1.0) | (R + 1.0 < B)
+    return mx.where(none, 0, n), D
+
+
+def _lg_geom(phi, a, b, ecc, r, f, cth, sth, dt, tidal=None):
+    """The outline at orbital phase phi (0 at mid-transit, on the near
+    side): (x0, y0, A, B) in its principal frame and whether it is in
+    front; ``tidal`` as _q_and_slope's."""
     if tidal is None:
         X, Y, _, _, front = _sky(phi, a, b, ecc)
     else:
@@ -566,9 +698,70 @@ def _count(phi, a, b, ecc, r, f, cth, sth, dt, tidal=None):
         sth, cth = sincos(th)
     x0, y0 = X * cth + Y * sth, -X * sth + Y * cth
     A, B = axes(r, mx.maximum(f, _F_SW[dt]))
-    _, valid = _limb_candidates(x0, y0, A + 0.0 * x0, B + 0.0 * x0, dt)
-    n = sum(v.astype(mx.int32) for v in valid)
-    return mx.where(front, n, 0)
+    return x0, y0, A + 0.0 * x0, B + 0.0 * x0, front
+
+
+def _count(phi, a, b, ecc, r, f, cth, sth, dt, tidal=None):
+    """Limb crossings of the outline at orbital phase phi (none on the far
+    side), and Delta there."""
+    x0, y0, A, B, front = _lg_geom(phi, a, b, ecc, r, f, cth, sth, dt, tidal)
+    n, D = _crossings(x0, y0, A, B, dt)
+    return mx.where(front, n, 0), D
+
+
+def _refine_grid(ph, geo, dt):
+    """ph (n, S), sorted, with the finer samples of _N_LEVELS rounds."""
+    n = ph.shape[0]
+    u = mx.array(np.linspace(0.0, 1.0, _N_FINE + 1)[1:-1], dtype=dt)
+    for _ in range(_N_LEVELS[dt]):
+        c, D = _count(ph, *geo)
+        S = ph.shape[-1]
+        chg = (c[:, 1:] != c[:, :-1]) | ((D[:, 1:] > 0) != (D[:, :-1] > 0))
+        no = mx.zeros_like(chg[:, :1])
+        wide = chg | mx.concatenate([chg[:, 1:], no], axis=-1) \
+            | mx.concatenate([no, chg[:, :-1]], axis=-1)
+        key = mx.sort(mx.where(wide, mx.arange(S - 1), S), axis=-1)[:, :_N_ACTIVE]
+        live = key < S - 1
+        j = mx.minimum(key, S - 2)
+        gl = mx.take_along_axis(ph[:, :-1], j, axis=-1)
+        gr = mx.take_along_axis(ph[:, 1:], j, axis=-1)
+        fine = gl[..., None] + (gr - gl)[..., None] * u
+        fine = mx.where(live[..., None], fine, ph[:, :1, None])
+        ph = mx.sort(mx.concatenate([ph, fine.reshape(n, -1)], axis=-1), axis=-1)
+    return ph
+
+
+def _add_extrema(ph, geo, dt):
+    """ph (n, S) plus up to _N_EXT extrema of Delta, golden-section refined:
+    those near enough zero, against the steps beside them, to hide a stretch
+    of other count -- a parabola through three samples strays from the
+    middle one by at most a quarter of the larger step, and the test allows
+    twice the step."""
+    D = _count(ph, *geo)[1]
+    dl, dr = D[:, 1:-1] - D[:, :-2], D[:, 2:] - D[:, 1:-1]
+    step = mx.maximum(mx.abs(dl), mx.abs(dr))
+    risk = (dl * dr <= 0) & (step > 0) & (mx.abs(D[:, 1:-1]) <= 2.0 * step)
+    prio = mx.where(risk, mx.abs(D[:, 1:-1]) / mx.where(step > 0, step, 1.0), mx.inf)
+    idx = mx.argsort(prio, axis=-1)[:, :_N_EXT]
+    good = mx.take_along_axis(prio, idx, axis=-1) < mx.inf
+    lo = mx.take_along_axis(ph[:, :-2], idx, axis=-1)
+    hi = mx.take_along_axis(ph[:, 2:], idx, axis=-1)
+    sgn = mx.where(mx.take_along_axis(dl, idx, axis=-1) >= 0, 1.0, -1.0)   # a maximum
+
+    def val(x):
+        return sgn * _count(x, *geo)[1]
+    g = 0.5 * (math.sqrt(5.0) - 1.0)
+    x1, x2 = hi - g * (hi - lo), lo + g * (hi - lo)
+    f1, f2 = val(x1), val(x2)
+    for _ in range(_N_GOLD[dt]):
+        left = f1 >= f2                       # the extremum lies in [lo, x2]
+        hi, lo = mx.where(left, x2, hi), mx.where(left, lo, x1)
+        y1, y2 = hi - g * (hi - lo), lo + g * (hi - lo)
+        new = val(mx.where(left, y1, y2))
+        x1, x2 = mx.where(left, y1, x2), mx.where(left, x1, y2)
+        f1, f2 = mx.where(left, new, f2), mx.where(left, f1, new)
+    tm = mx.where(good, 0.5 * (lo + hi), ph[:, :1])
+    return mx.sort(mx.concatenate([ph, tm], axis=-1), axis=-1)
 
 
 def _large_kinks(a, b, r, f, theta, k=None, h=None, ci=None, consts=None,
@@ -600,9 +793,12 @@ def _large_kinks(a, b, r, f, theta, k=None, h=None, ci=None, consts=None,
     lo, hi = cA[0], cA[3]
     pad = 0.02 * (hi - lo) + 1e-9
     lo, hi = lo - pad, hi + pad
-    S = _N_SAMPLE
-    ph = lo + (hi - lo) * mx.array(np.linspace(0.0, 1.0, S), dtype=dt)     # (n, S)
-    cnt = _count(ph, a, b, ecc, r, f, cth, sth, dt, tid)
+    tol = _KINK_TOL[dt] * (hi - lo)
+    geo = (a, b, ecc, r, f, cth, sth, dt, tid)
+    ph = lo + (hi - lo) * mx.array(np.linspace(0.0, 1.0, _N_SAMPLE), dtype=dt)
+    ph = _add_extrema(_refine_grid(ph, geo, dt), geo, dt)
+    S = ph.shape[-1]
+    cnt = _count(ph, *geo)[0]
     change = cnt[:, 1:] != cnt[:, :-1]
     key = mx.sort(mx.where(change, mx.arange(S - 1), S), axis=-1)[:, :_N_EVENTS]
     ok = key < S
@@ -610,25 +806,44 @@ def _large_kinks(a, b, r, f, theta, k=None, h=None, ci=None, consts=None,
     plo = mx.take_along_axis(ph[:, :-1], j, axis=-1)
     phi = mx.take_along_axis(ph[:, 1:], j, axis=-1)
     clo = mx.take_along_axis(cnt[:, :-1], j, axis=-1)
-    # each bracket refined by _N_SECT-way sections, one count over all of
-    # them per round, to the first change (bisection's answer) -- a few
-    # rounds of one wide evaluation where bisection takes ~40 narrow ones
+    chi = mx.take_along_axis(cnt[:, 1:], j, axis=-1)
 
     def ex(v):
         return v[..., None]
     a3, b3, r3, f3, c3, s3 = (ex(v) for v in (a, b, r, f, cth, sth))
     ecc3 = None if ecc is None else (ex(ecc[0]), tuple(ex(c) for c in ecc[1]))
     tid3 = None if tid is None else tuple(ex(v) for v in tid)
-    M = _N_SECT
-    u = mx.array(np.linspace(0.0, 1.0, M + 1)[1:-1], dtype=dt)
-    for _ in range(_N_ROUNDS[dt]):
-        pts = ex(plo) + ex(phi - plo) * u                         # (n, E, M - 1)
-        same = _count(pts, a3, b3, ecc3, r3, f3, c3, s3, dt, tid3) == ex(clo)
-        lead = mx.sum(mx.cumprod(same.astype(mx.int32), axis=-1), axis=-1)
-        g = mx.concatenate([ex(plo), pts, ex(phi)], axis=-1)       # (n, E, M + 1)
-        plo = mx.take_along_axis(g, ex(lead), axis=-1)[..., 0]
-        phi = mx.take_along_axis(g, ex(lead + 1), axis=-1)[..., 0]
-    return sg(mx.where(ok, 0.5 * (plo + phi), mx.inf))
+    geo3 = (a3, b3, ecc3, r3, f3, c3, s3, dt, tid3)
+    tol3 = ex(tol)
+    M_ = _N_SECT
+    u = mx.array(np.linspace(0.0, 1.0, M_ + 1)[1:-1], dtype=dt)
+    # each bracket's changes in turn, by _N_SECT-way sections (one count
+    # over all of them per round, to the first change: bisection's answer)
+    out = []
+    pl0, cl = plo, clo
+    for _ in range(_N_REP):
+        live = ok & (cl != chi)
+        pl, pr = pl0, phi
+        for _ in range(_N_ROUNDS[dt]):
+            pts = ex(pl) + ex(pr - pl) * u                        # (n, E, M - 1)
+            same = _count(pts, *geo3)[0] == ex(cl)
+            lead = mx.sum(mx.cumprod(same.astype(mx.int32), axis=-1), axis=-1)
+            g = mx.concatenate([ex(pl), pts, ex(pr)], axis=-1)    # (n, E, M + 1)
+            pl = mx.take_along_axis(g, ex(lead), axis=-1)[..., 0]
+            pr = mx.take_along_axis(g, ex(lead + 1), axis=-1)[..., 0]
+        out.append(mx.where(live, 0.5 * (pl + pr), mx.inf))
+        pl0 = mx.minimum(pr + tol, phi)
+        cl = mx.where(live, _count(ex(pl0), *geo3)[0][..., 0], chi)
+    kk = mx.sort(mx.concatenate(out, axis=-1), axis=-1)
+    return sg(_merge_kinks(kk, tol))
+
+
+def _merge_kinks(kk, tol):
+    """(n, m) sorted kinks: those within tol of the one before dropped,
+    the first _N_EVENTS kept."""
+    gap = kk[:, 1:] - kk[:, :-1]
+    dup = mx.concatenate([mx.zeros_like(kk[:, :1]) > 0, gap <= tol], axis=-1)
+    return mx.sort(mx.where(dup, mx.inf, kk), axis=-1)[:, :_N_EVENTS]
 
 
 def _tidal_domain(xp, rv, q, a=None, ci=None, e=None, mu=None, tol=1e-12,

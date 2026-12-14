@@ -197,8 +197,22 @@ def _compiling(dtype):
 
 
 def _bucket(n, dtype):
-    """A stage's lane count for n lanes: compiled, a power of two."""
+    """A stage's lane count for n lanes: compiled, a power of two. Every
+    compiled stage's shapes come from these buckets: MLX keeps a trace per
+    input shape for good, each holding its constants' buffers, so a count
+    that follows the data (the lanes in reach, a batch's sample count)
+    would add one per call until Metal's limit on live allocations."""
     return 1 << max(3, (int(n) - 1).bit_length()) if _compiling(dtype) else int(n)
+
+
+def _sample_bucket(n, dtype):
+    """The event samples' interval count for n: compiled, n rounded up to a
+    quarter octave (at most a quarter more samples), else n."""
+    n = int(n)
+    if not _compiling(dtype) or n <= 8:
+        return n
+    s = 1 << (n.bit_length() - 3)
+    return -(-n // s) * s
 
 
 def _padded(ix, size):
@@ -273,7 +287,12 @@ def _screen(Q, cols, hw0, screen, dtype):
     Every sign change the event search can find is kept, spurious ones
     included, so its result is unchanged."""
     rp, rs, vb, vm = screen
-    c = np.array(_run(_centres, Q, *cols), dtype=np.float64)
+    m = cols[0].shape[0]
+    if _bucket(m, dtype) != m:                                      # the last lane repeated
+        ix = mx.array(_padded(np.arange(m), _bucket(m, dtype)).astype(np.int32))
+        take = lambda v: mx.take(v, ix, axis=0)                     # noqa: E731
+        Q, cols = _lanes(Q, take), [take(v) for v in cols]
+    c = np.array(_run(_centres, Q, *cols), dtype=np.float64)[:m]
     zp, zm = np.hypot(c[:, 0], c[:, 1]), np.hypot(c[:, 2], c[:, 3])
     d = np.hypot(c[:, 2] - c[:, 0], c[:, 3] - c[:, 1])
     slack = 1e-5 if dtype == mx.float32 else 1e-10
@@ -301,12 +320,16 @@ def _brackets(Q, cols, hw0, n_sample, dtype):
     1 times across each exposure: per kink its lane, its event function and
     its bracket (lo, hi) as offsets from the exposure centre, host arrays
     ordered by lane, at most _K_SPLIT per lane (the earliest). The samples
-    are taken in blocks of lanes (``_run``, each a bucketed count)."""
+    are taken in blocks of lanes (``_run``, each a bucketed count), the
+    samples padded to ``_sample_bucket``'s count by repeating the last: no
+    sign change between equal samples, so the same brackets."""
     j = np.arange(n_sample + 1, dtype=np.float64) / n_sample
     deltas = -hw0 + 2.0 * hw0 * j
+    nb = _sample_bucket(n_sample, dtype)
+    deltas = np.concatenate([deltas, np.full(nb - n_sample, deltas[-1])])
     dm = mx.array(deltas, dtype=dtype)[None, :]
     m = cols[0].shape[0]
-    step = max(1, _EVENT_BLOCK // (n_sample + 1))
+    step = max(1, _EVENT_BLOCK // (nb + 1))
     found = []
     for i in range(0, m, step):
         c = min(step, m - i)
@@ -562,7 +585,10 @@ def flux_dev_moon_t(dt, k, turns, P, kind, large=False, exp_time=0.0, n_gl=7,
     Q = _prep(P, dtype)
     QH = _host(Q)                                                   # frozen, no graph
     col = _lanes(QH, lambda v: v.reshape(-1, 1))                    # (n, 1) columns
-    zB = np.broadcast_to(np.array(_run(_reach_z, col, dt_m[None], k_m[None])), (n, m))
+    if n_sets is not None and _bucket(n, dtype) != n:               # the last set repeated
+        nx = mx.array(_padded(np.arange(n), _bucket(n, dtype)).astype(np.int32))
+        col = _lanes(col, lambda v: mx.take(v, nx, axis=0))
+    zB = np.broadcast_to(np.array(_run(_reach_z, col, dt_m[None], k_m[None]))[:n], (n, m))
     sel = np.nonzero((zB < reach[:, None]).reshape(-1))[0]
     out_cols = None
     if sel.size:

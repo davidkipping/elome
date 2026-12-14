@@ -3,6 +3,39 @@
 All notable changes to Elómë. Versioning: semantic-ish (MAJOR.MINOR.PATCH);
 every release is tagged `vX.Y.Z` in git.
 
+## [0.26.2] — 2026-12-14
+
+### Fixed
+- **The contact rule's split points for oblate and locked planets beyond
+  the two-crossing domain.** They were found by sampling the number of
+  limb crossings 48 times across the event, which stepped over brief
+  stretches of four crossings and the close clusters of kinks near a
+  symmetric transit ($b \approx 0$, `theta` near 0 or 90°). A missed
+  stretch costs about the square root of its width, so no fixed sampling
+  suffices: one 5e-5 d long left 1.6e-4 in an exposure-averaged light
+  curve. The crossings are now counted in closed form, from the
+  discriminant and two invariants of the limb quartic (in float32 by
+  float-float arithmetic, where plain float32 flickers near a tangency).
+  The search refines the samples where the count or the discriminant's
+  sign changes, and adds the discriminant's extrema that lie near enough
+  zero to hide a stretch. On random, near-symmetric and exactly symmetric
+  test sets, float64 and the float32 GPU kernel find the kinks of a
+  brute-force scan, and the contact rule matches an independent
+  reference to its quadrature floor.
+- **Long float32 fits of a planet with a moon under the contact rule no
+  longer exhaust Metal's allocations.** Three compiled stages of the
+  event search took shapes that followed each call: the number of
+  points in reach, the sample count, and the number of parameter sets.
+  MLX keeps a trace per input shape for the life of the process, each
+  holding its constants' buffers, so a sampler evaluating many batches
+  added live buffers on almost every call. After about 30,000 batches
+  that reached Metal's limit (`[metal::malloc] Resource limit (499000)
+  exceeded`). Clearing MLX's cache could not help, since the buffers
+  were in use. These shapes are now bucketed like the others. The sample
+  count rounds up to a quarter octave by repeating the last sample, so
+  the kinks found are unchanged, bit for bit. The number of traces stays
+  fixed over a run, and speed is unchanged.
+
 ## [0.26.1] — 2026-12-05
 
 ### Fixed
