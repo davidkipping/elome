@@ -130,6 +130,10 @@ _N_SECT = 32                    # sections per refinement round
 # far inside a quadrature node's spacing
 _N_ROUNDS = {mx.float64: 6, mx.float32: 4}
 _K_SPLIT = 4                    # split points per exposure
+# beyond the two-crossing domain: one per kink, as many as an outline has
+# (the graph cannot read how many fall in one exposure: TransitModel
+# compiles it; the kernels skip the empty pieces)
+_K_LARGE = _N_EVENTS
 
 
 def _q_of_g(g, n=8):
@@ -709,6 +713,15 @@ def _count(phi, a, b, ecc, r, f, cth, sth, dt, tidal=None):
     return mx.where(front, n, 0), D
 
 
+def _risky(D):
+    """(n, S - 2): the interior samples of D (n, S) at a discrete extremum
+    near enough zero, against the steps beside it, to hide a stretch of
+    other count (``_add_extrema``)."""
+    dl, dr = D[:, 1:-1] - D[:, :-2], D[:, 2:] - D[:, 1:-1]
+    step = mx.maximum(mx.abs(dl), mx.abs(dr))
+    return (dl * dr <= 0) & (step > 0) & (mx.abs(D[:, 1:-1]) <= 2.0 * step)
+
+
 def _refine_grid(ph, geo, dt):
     """ph (n, S), sorted, with the finer samples of _N_LEVELS rounds."""
     n = ph.shape[0]
@@ -720,6 +733,11 @@ def _refine_grid(ph, geo, dt):
         no = mx.zeros_like(chg[:, :1])
         wide = chg | mx.concatenate([chg[:, 1:], no], axis=-1) \
             | mx.concatenate([no, chg[:, :-1]], axis=-1)
+        # and both gaps beside an extremum of Delta near enough zero to
+        # hide a stretch (_add_extrema's test): a gap may hold several,
+        # of which a golden-section search finds one
+        risk = _risky(D)
+        wide = wide | mx.concatenate([risk, no], axis=-1) | mx.concatenate([no, risk], axis=-1)
         key = mx.sort(mx.where(wide, mx.arange(S - 1), S), axis=-1)[:, :_N_ACTIVE]
         live = key < S - 1
         j = mx.minimum(key, S - 2)
@@ -740,7 +758,7 @@ def _add_extrema(ph, geo, dt):
     D = _count(ph, *geo)[1]
     dl, dr = D[:, 1:-1] - D[:, :-2], D[:, 2:] - D[:, 1:-1]
     step = mx.maximum(mx.abs(dl), mx.abs(dr))
-    risk = (dl * dr <= 0) & (step > 0) & (mx.abs(D[:, 1:-1]) <= 2.0 * step)
+    risk = _risky(D)
     prio = mx.where(risk, mx.abs(D[:, 1:-1]) / mx.where(step > 0, step, 1.0), mx.inf)
     idx = mx.argsort(prio, axis=-1)[:, :_N_EXT]
     good = mx.take_along_axis(prio, idx, axis=-1) < mx.inf
@@ -991,13 +1009,36 @@ def _in_tidal_domain(rv, q, e=None, a=None, ci=None, mu=None, large=False):
 # the graph
 # --------------------------------------------------------------------------
 
-def _exposure_nodes_kinks(t, period, exp_time, kinks, n_gl, dtype):
+def _split_count(kinks, period, exp_time, most):
+    """The contact rule's split points per exposure for these kinks ((n,
+    E) phase offsets, +inf in unused slots): the most of them any one
+    window of exp_time can hold, at least _K_SPLIT and at most ``most``.
+    An exposure that held more than it splits at would leave a kink inside
+    a piece, which then converges only slowly in n_gl (a nearly edge-on
+    ring's crowd of kinks: 5e-5 at n_gl = 5). It reads the kinks on the
+    host, so only an eager caller may ask (rings_tau's graph, which is
+    never compiled): under mx.compile that read is not an exception but a
+    broken interpreter, and the oblate graph, which TransitModel compiles,
+    takes _K_LARGE instead."""
+    kn = np.array(mx.stop_gradient(kinks), dtype=np.float64)
+    per = np.array(mx.stop_gradient(period), dtype=np.float64)
+    te = np.sort(kn * (np.reshape(per, (-1, 1)) if per.ndim else per) / _TWO_PI, axis=-1)
+    fin = np.isfinite(te)
+    te = np.where(fin, te, 0.0)
+    best = 0
+    for j in range(te.shape[-1]):
+        c = np.sum(fin & fin[:, j:j + 1] & (te >= te[:, j:j + 1])
+                   & (te - te[:, j:j + 1] < exp_time), axis=-1)
+        best = max(best, int(np.max(c, initial=0)))
+    return int(min(max(best, _K_SPLIT), most))
+
+
+def _exposure_nodes_kinks(t, period, exp_time, kinks, n_gl, dtype, k_split=_K_SPLIT):
     """Nodes and weights over each exposure window [t - e/2, t + e/2],
-    split at the kinks inside it (the earliest _K_SPLIT; more in one
-    exposure would need kinks closer than exp_time / 5). t:
-    (n, ...) times since mid-transit; kinks: (n, E) phase offsets. Returns
-    (times, weights) with a trailing axis of (_K_SPLIT + 1) * n_gl,
-    weights summing to 1."""
+    split at the kinks inside it (the earliest ``k_split``: _split_count's,
+    as many as one exposure holds). t: (n, ...) times since mid-transit;
+    kinks: (n, E) phase offsets. Returns (times, weights) with a trailing
+    axis of (k_split + 1) * n_gl, weights summing to 1."""
     from .exposure import gauss_legendre
     xg, wg = gauss_legendre(n_gl)
     xg, wg = mx.array(xg, dtype=dtype), mx.array(wg, dtype=dtype)
@@ -1009,8 +1050,9 @@ def _exposure_nodes_kinks(t, period, exp_time, kinks, n_gl, dtype):
     per = mx.reshape(period, (-1,) + extra + (1,)) if period.ndim else period
     te = tc[..., None] + kn * (per / _TWO_PI)
     inside = (te > t1[..., None]) & (te < t2[..., None])
-    key = mx.sort(mx.where(inside, te, mx.inf), axis=-1)[..., :_K_SPLIT]
-    edges = [t1] + [mx.where(mx.isinf(key[..., j]), t2, key[..., j]) for j in range(_K_SPLIT)] + [t2]
+    key = mx.sort(mx.where(inside, te, mx.inf), axis=-1)[..., :k_split]
+    edges = [t1] + [mx.where(mx.isinf(key[..., j]), t2, key[..., j])
+                    if j < key.shape[-1] else t2 for j in range(k_split)] + [t2]
     for i in range(1, len(edges)):
         edges[i] = mx.maximum(edges[i], edges[i - 1])
     times, weights = [], []
@@ -1051,7 +1093,7 @@ def _contact_kh(k, h, ew):
 
 def _tau_graph(tau, period, a, b, r, f, theta, w2d, exp_time, mode, n_gl,
                n_sub, law, basis=False, k=None, h=None, ew=False,
-               contacts=None, tidal=False, cm=None, large=False):
+               contacts=None, tidal=False, cm=None, large=False, k_split=None):
     """The oblate counterpart of ``metal_hybrid._tau_graph``: the same
     exposure rules, contacts detached and the period detached in the node
     map exactly as there. ``contacts``: the contact rule's (n, 4)
@@ -1111,8 +1153,10 @@ def _tau_graph(tau, period, a, b, r, f, theta, w2d, exp_time, mode, n_gl,
             contacts = (_graph_kinks if large else _graph_contacts)(
                 a, b, r, f, theta, k, h, ew, tidal, cm)
         if large:
+            if k_split is None:
+                k_split = _K_LARGE
             T, W = _exposure_nodes_kinks(tau, mx.stop_gradient(per1), exp_time,
-                                         contacts, int(n_gl), tau.dtype)
+                                         contacts, int(n_gl), tau.dtype, k_split)
         else:
             cs = tuple(contacts[:, j:j + 1] for j in range(4))
             T, W = exposure_nodes(tau, tau * 0.0, mx.stop_gradient(per1),
@@ -1157,21 +1201,21 @@ _OBLATE_BLOCK = 1 << 18
 _LARGE_BLOCK = 1 << 16
 
 
-def _nodes_per_time(exp_time, mode, n_gl, n_sub):
+def _nodes_per_time(exp_time, mode, n_gl, n_sub, k_split=_K_SPLIT):
     """Points the graph evaluates per time (``_tau_graph``'s exposure rule:
-    the contact rule's five pieces of n_gl nodes)."""
+    the contact rule's k_split + 1 pieces of n_gl nodes)."""
     if mode == M._INT_NONE or exp_time == 0.0:
         return 1
     if mode == M._INT_SUPER:
         return max(int(n_sub), 1)
-    return 5 * int(n_gl)
+    return (int(k_split) + 1) * int(n_gl)
 
 
 _block_fns: dict = {}
 
 
 def _block_fn(exp_time, mode, n_gl, n_sub, law, basis, ew, present,
-              compiled, tidal=False, large=False):
+              compiled, tidal=False, large=False, k_split=None):
     """``run(tt, rows)`` for _in_blocks: _tau_graph on one block's rows
     (``present``: which of them are arrays). ``compiled``: under
     mx.compile, cached per configuration -- every block has one shape, so
@@ -1182,11 +1226,11 @@ def _block_fn(exp_time, mode, n_gl, n_sub, law, basis, ew, present,
         *p6, w, kk, hh, c, cm = [next(it) if p else None for p in present]
         return _tau_graph(tt, *p6, w, exp_time, mode, n_gl, n_sub, law,
                           basis=basis, k=kk, h=hh, ew=ew, contacts=c,
-                          tidal=tidal, cm=cm, large=large)
+                          tidal=tidal, cm=cm, large=large, k_split=k_split)
     fn = raw
     if compiled:
         key = (float(exp_time), int(mode), int(n_gl), int(n_sub), law,
-               bool(basis), bool(ew), present, bool(tidal), bool(large))
+               bool(basis), bool(ew), present, bool(tidal), bool(large), k_split)
         fn = _block_fns.get(key)
         if fn is None:
             fn = _block_fns[key] = mx.compile(raw)
@@ -1340,13 +1384,14 @@ def flux_dev_from_tau_oblate(tau, period, a, b, r, f, theta, law, u,
         contact = mode not in (M._INT_NONE, M._INT_SUPER) and exp_time != 0.0
         cs = ((_graph_kinks if large else _graph_contacts)(
             *pc[1:6], kh[0], kh[1], ew, tidal, cm) if contact else None)
+        ks = _K_LARGE if contact and large else _K_SPLIT
 
         rows = [*pc[:6], w2d, *kh, cs, cm]
         run = _block_fn(exp_time, mode, n_gl, n_sub, law, basis, ew,
                         tuple(x is not None for x in rows), compile_blocks,
-                        tidal, large)
+                        tidal, large, ks)
         out = _in_blocks(run, tau2d, rows,
-                         _nodes_per_time(exp_time, mode, n_gl, n_sub),
+                         _nodes_per_time(exp_time, mode, n_gl, n_sub, ks),
                          _LARGE_BLOCK if large else _OBLATE_BLOCK)
         if tidal:
             ok = dom[:, None]
@@ -1443,7 +1488,7 @@ def _eclipse_contacts(period, a, b, r, f, theta, k=None, h=None, ew=False,
 
 
 def _eclipse_graph_contact(tau, rows, dev, cs, ew, exp_time, n_gl,
-                           large=False):
+                           large=False, k_split=_K_SPLIT):
     """_eclipse_graph averaged over each exposure by the contact rule:
     Gauss-Legendre on the window split at the contacts, which are held
     about mid-eclipse (_eclipse_contacts) and move with it, as the kernel's
@@ -1457,7 +1502,7 @@ def _eclipse_graph_contact(tau, rows, dev, cs, ew, exp_time, n_gl,
     d = d - per * mx.round(d / per)
     if large:
         T, W = _exposure_nodes_kinks(d, mx.stop_gradient(per), exp_time, cs,
-                                     int(n_gl), tau.dtype)
+                                     int(n_gl), tau.dtype, k_split)
     else:
         T, W = exposure_nodes(d, 0.0, mx.stop_gradient(per), exp_time,
                               tuple(cs[:, j:j + 1] for j in range(4)), int(n_gl),
@@ -1470,18 +1515,19 @@ def _eclipse_graph_contact(tau, rows, dev, cs, ew, exp_time, n_gl,
 _eclipse_block_fns: dict = {}
 
 
-def _eclipse_block_fn(ecc, ew, compiled, exp_time=0.0, n_gl=0, large=False):
+def _eclipse_block_fn(ecc, ew, compiled, exp_time=0.0, n_gl=0, large=False,
+                      k_split=_K_SPLIT):
     """``run(tt, rows)`` for _in_blocks, as _block_fn's. ``n_gl`` > 0: the
     contact rule, the rows ending in (dev, cs) (_eclipse_contacts)."""
     def raw(tt, *rows):
         if n_gl:
             return _eclipse_graph_contact(tt, rows[:-2], *rows[-2:], ew,
-                                          exp_time, n_gl, large)
+                                          exp_time, n_gl, large, k_split)
         return _eclipse_graph(tt, *rows[:6], *(rows[6:] if ecc else ()),
                               ew=ew, large=large)
     fn = raw
     if compiled:
-        key = (bool(ecc), bool(ew), float(exp_time), int(n_gl), bool(large))
+        key = (bool(ecc), bool(ew), float(exp_time), int(n_gl), bool(large), int(k_split))
         fn = _eclipse_block_fns.get(key)
         if fn is None:
             fn = _eclipse_block_fns[key] = mx.compile(raw)
@@ -1542,9 +1588,10 @@ def eclipse_dev_from_tau_oblate(tau, period, a, b, r, f, theta, k=None,
     elif contact:
         # the split depends on the parameters alone: once per set
         split = _eclipse_contacts(*rows, ew=ew, large=large)
+        ks = _K_LARGE if large else _K_SPLIT
         out = _in_blocks(_eclipse_block_fn(ecc, ew, compile_blocks, exp_time,
-                                           int(n_gl), large),
-                         tau2d, rows + list(split), 5 * int(n_gl),
+                                           int(n_gl), large, ks),
+                         tau2d, rows + list(split), (ks + 1) * int(n_gl),
                          _LARGE_BLOCK if large else _OBLATE_BLOCK)
     else:
         out = _in_blocks(_eclipse_block_fn(ecc, ew, compile_blocks, large=large),

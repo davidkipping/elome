@@ -83,9 +83,12 @@ the star and each arc of the limb inside the ellipse, and covers the case
 where the star is wholly hidden. For an outline larger than the star the
 even terms are integrated along each arc by Gauss-Legendre, because
 their Fourier sums cancel there. In float32 the GPU kernels carry this
-general form too, built only into the kernels of a planet that needs it,
-and split the contact rule's exposures where the number of limb
-crossings changes, for transits and secondary eclipses alike.
+general form too, built only into the kernels of a planet that needs it.
+The contact rule splits each exposure at every point inside it where the
+number of limb crossings changes, up to all eight an outline can have,
+for transits and secondary eclipses alike. An exposure longer than the
+whole event (a transit of a white dwarf lasts minutes) is still
+integrated piece by piece.
 
 Which form a call takes:
 

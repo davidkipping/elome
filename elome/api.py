@@ -1769,8 +1769,12 @@ class TransitModel:
             fn = raw
         else:
             whole = mx.compile(raw)
-            nodes = oblate_tau._nodes_per_time(exp_time, mode, n_gl, 1)
             large = bool(self._large)
+            # compiled, the kinks cannot be read: as many splits as an
+            # outline beyond the two-crossing domain may need
+            nodes = oblate_tau._nodes_per_time(
+                exp_time, mode, n_gl, 1,
+                oblate_tau._K_LARGE if large else oblate_tau._K_SPLIT)
 
             def fn(tt, t0, *rest):
                 # The graph (fp64) runs in blocks of _OBLATE_BLOCK points

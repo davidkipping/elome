@@ -3,6 +3,39 @@
 All notable changes to Elómë. Versioning: semantic-ish (MAJOR.MINOR.PATCH);
 every release is tagged `vX.Y.Z` in git.
 
+## [0.26.3] — 2026-12-14
+
+### Fixed
+- **The contact rule's kinks for ringed planets.** Each outline (the
+  planet and both ring edges) had its limb crossings sampled 48 times.
+  That stepped over the brief stretches of four crossings that a nearly
+  edge-on ring edge makes as it crosses the limb, where two kinks fall
+  within one sampling step and cancel: 10% of random nearly edge-on
+  rings lost kinks. Each outline is an ellipse, so the rings now use the
+  finder of oblate planets beyond the two-crossing domain, in float64 and
+  in the float32 kernel. On random, near-symmetric and star-sized ring
+  test sets, both find the kinks of a brute-force scan.
+- **Kinks the oblate finder missed on thin outlines.** When several
+  extrema of the discriminant shared one coarse gap, the finder refined
+  only one, and a stretch of four crossings beside another went unseen.
+  Gaps beside an extremum near enough zero to hide a stretch are now
+  refined as well, which only adds samples.
+- **Exposures holding more than four kinks.** The contact rule split
+  each exposure at its earliest four kinks and integrated across the
+  rest. A nearly edge-on ring can crowd ten kinks into a 30-minute
+  exposure, and an exposure longer than a whole event (a planet
+  transiting a white dwarf in minutes) holds all of an outline's eight.
+  Such light curves were off by 2–8e-5 at `n_gl = 5`. An exposure is now
+  split at every kink inside it, up to 12 for a ringed planet and 8 for
+  an oblate one beyond the two-crossing domain. The float32 kernels
+  evaluate only the pieces that exist, so an exposure with four kinks or
+  fewer costs what it did. The float64 ring graph sizes its split to the
+  most kinks any exposure of the call holds. The float64 oblate graph
+  can't read that inside `TransitModel`'s compiled function, so for a
+  planet beyond the two-crossing domain it always splits at 8, at 9/5
+  of the evaluations under the contact rule. A crowded ring's exposures
+  now match a converged reference to 6e-7 at `n_gl = 5`.
+
 ## [0.26.2] — 2026-12-14
 
 ### Fixed

@@ -11,20 +11,22 @@ kernels of ``metal_rings``.
 or a ring edge -- is tangent to the stellar limb, i.e. where its number of
 limb crossings changes: first and last contact, the planet fully on the
 disc, a nearly edge-on ring going from two crossings to four and back, a
-ring edge larger than the star closing round it. Per outline, the count is
-sampled at _N_SAMPLE phases across the window in which its circumscribed
-circle can touch the star, and every change is bisected to a phase (at
-most _N_EVENTS per outline). Two changes closer than the sampling step
-that cancel are missed -- a brief 2 -> 4 -> 2 episode, whose effect on an
-exposure average is correspondingly small. Kinks are split points of the
-exposure quadrature only, detached, as the spherical and oblate contacts
-are.
+ring edge larger than the star closing round it. Each outline is an
+ellipse, the oblate outline of radius sqrt(A B) and flattening 1 - B / A,
+so its kinks are ``oblate_tau._large_kinks``' (``metal_oblate.
+large_kinks_kernel``'s in float32): the crossings counted in closed form,
+the samples refined wherever the count or the discriminant changes sign
+and at the discriminant's extrema near zero, which finds the brief
+two-four-two episodes of a nearly edge-on ring that fall between samples
+(at most oblate_tau._N_EVENTS per outline). Kinks are split points of the exposure
+quadrature only, detached, as the spherical and oblate contacts are.
 
 **Exposures.** ``integration="contact"`` splits each exposure window at
-the kinks that fall inside it -- at most _K_SPLIT of them, nearest first --
-and integrates each piece by Gauss-Legendre: (_K_SPLIT + 1) * n_gl nodes
-per exposure whatever the number of kinks along the transit, the same
-count as the spherical and oblate rule.
+the kinks that fall inside it and integrates each piece by Gauss-Legendre.
+A nearly edge-on ring can crowd up to ten kinks into one exposure, so the
+split takes as many as any one exposure holds (``oblate_tau.
+_split_count``): _K_SPLIT, the spherical and oblate count, unless more fall
+in one window, up to _K_RING; (k + 1) * n_gl nodes per exposure.
 """
 
 from __future__ import annotations
@@ -36,20 +38,18 @@ import numpy as np
 
 from . import metal as M
 from .dtypes import fp64_on_cpu
-from .exposure import contact_offsets, contact_offsets_anchored
 from .hybrid import combine_cols, get_law
-from .oblate import _F_SW
 from .oblate_tau import (_K_SPLIT, _contact_kh, _exposure_nodes_kinks, _in_blocks,
-                         _orbit_consts, _sky)
-from .rings import _check_ring, _crossings, ring_axes, shape_cols_ring
+                         _large_kinks, _orbit_consts, _sky, _split_count)
+from .rings import _check_ring, shape_cols_ring
 from .trig import sincos
 
 __all__ = ["ring_kinks", "flux_dev_from_tau_ring"]
 
 _TWO_PI = 2.0 * math.pi
-_N_SAMPLE = 48                                    # count samples per outline
-_N_EVENTS = 8                                     # kinks kept per outline
-_N_BISECT = {mx.float64: 40, mx.float32: 24}
+# split points per exposure at most: a nearly edge-on ring's crowd of kinks
+# (_split_count; the planet's and both edges' within one exposure)
+_K_RING = 12
 # Evaluation points (sets x times x exposure nodes) per block of the graph
 # (oblate_tau._in_blocks): ~1 GB of fp64 intermediates and cache.
 _RING_BLOCK = 1 << 15
@@ -59,82 +59,49 @@ _RING_BLOCK = 1 << 15
 # kinks
 # --------------------------------------------------------------------------
 
-def _count(phi, a, b, ecc, A, B, cth, sth, dt):
-    """Limb crossings of an outline (semi-axes A, B) at orbital phase phi
-    (0 on the far side)."""
-    X, Y, _, _, front = _sky(phi, a, b, ecc)
-    x0, y0 = X * cth + Y * sth, -X * sth + Y * cth
-    A, B = A + 0.0 * x0, B + 0.0 * x0
-    circ = (A - B) <= _F_SW[dt] * A
-    _, valid = _crossings(x0, y0, A, B, circ, dt)
-    n = sum(v.astype(mx.int32) for v in valid)
-    return mx.where(front, n, 0)
+def _outlines(r, f, ring_in, ring_out, ring_f):
+    """The three outlines as oblate ones, (r, f) each stacked (3 n,): the
+    planet's own, and a ring edge of radius R the ellipse (R, R (1 -
+    ring_f)), of area-equivalent radius R sqrt(1 - ring_f) and flattening
+    ring_f."""
+    n = max(v.shape[0] for v in (r, f, ring_in, ring_out, ring_f))
+    q = mx.sqrt(1.0 - ring_f)
+    rs = [r, ring_in * r * q, ring_out * r * q]
+    fs = [f, ring_f, ring_f]
+    return (mx.concatenate([mx.broadcast_to(v, (n,)) for v in rs]),
+            mx.concatenate([mx.broadcast_to(v, (n,)) for v in fs]), n)
 
 
-def _outline_kinks(a, b, ecc, A, B, cth, sth, window, dt):
-    """(phases, ok), each (n, _N_EVENTS): where this outline's crossing
-    count changes, bisected from a sampled count."""
-    lo, hi = window
-    S = _N_SAMPLE
-    u = mx.array(np.linspace(0.0, 1.0, S), dtype=dt)
-    ph = lo + (hi - lo) * u                                   # (n, S)
-    cnt = _count(ph, a, b, ecc, A, B, cth, sth, dt)
-    change = cnt[:, 1:] != cnt[:, :-1]                        # (n, S - 1)
-    idx = mx.arange(S - 1)
-    key = mx.sort(mx.where(change, idx, S), axis=-1)[:, :_N_EVENTS]
-    ok = key < S
-    k = mx.minimum(key, S - 2)
-    plo = mx.take_along_axis(ph[:, :-1], k, axis=-1)
-    phi = mx.take_along_axis(ph[:, 1:], k, axis=-1)
-    clo = mx.take_along_axis(cnt[:, :-1], k, axis=-1)
-    for _ in range(_N_BISECT[dt]):
-        mid = 0.5 * (plo + phi)
-        same = _count(mid, a, b, ecc, A, B, cth, sth, dt) == clo
-        plo = mx.where(same, mid, plo)
-        phi = mx.where(same, phi, mid)
-    return 0.5 * (plo + phi), ok
+def _stack3(v, n):
+    """v (n,) or (n, ...), or None: three copies stacked along axis 0."""
+    if v is None:
+        return None
+    if isinstance(v, tuple):
+        return tuple(_stack3(c, n) for c in v)
+    return mx.concatenate([mx.broadcast_to(v, (n,) + v.shape[1:])] * 3, axis=0)
+
+
+def _per_set(kk, n):
+    """(3 n, m) outline rows -> (n, 3 m) per set, sorted."""
+    return mx.sort(mx.concatenate(mx.split(kk, 3, axis=0), axis=-1), axis=-1)
 
 
 def _ring_kinks(a, b, r, f, theta, ring_in, ring_out, ring_f, k=None, h=None,
                 ci=None, consts=None):
-    """ring_kinks' work on canonical (n,) inputs: (n, 3 * _N_EVENTS) kink
-    phases, sorted, +inf where an outline has fewer. Detached."""
+    """ring_kinks' work on canonical (n,) inputs: (n, 3 * oblate_tau._N_EVENTS) kink
+    phases, sorted, +inf where an outline has fewer. Detached. The three
+    outlines are solved as one (3 n,) chain of oblate outlines."""
     sg = mx.stop_gradient
-    a, b, r, f, theta, ring_in, ring_out, ring_f = (
-        sg(v)[:, None] for v in (a, b, r, f, theta, ring_in, ring_out, ring_f))
-    dt = a.dtype
+    r3, f3, n = _outlines(*(sg(v) for v in (r, f, ring_in, ring_out, ring_f)))
+    a, b, theta = (_stack3(sg(v), n) for v in (a, b, theta))
     if k is None:
-        ecc = None
+        kk = _large_kinks(a, b, r3, f3, theta)
     else:
-        from .anchored import anchor_constants
-        k, h, ci = (sg(v)[:, None] for v in (k, h, ci))
-        consts = (tuple(sg(c) for c in anchor_constants(k, h)) if consts is None
-                  else tuple(sg(c)[:, None] if c.ndim == 1 else sg(c) for c in consts))
-        ecc = (ci, consts)
-    sth, cth = sincos(theta)
-    planet, edges = ring_axes(r, f, ring_in, ring_out, ring_f)
-    # The three outlines solved as one (3 n, 1) chain: each row's arithmetic
-    # is unchanged, with a third of the ops of three solves (eager, the
-    # sampled counts and bisections are ~2e5 small ops per outline).
-    outlines = [planet] + edges
-    n = max(v.shape[0] for v in (a, b, cth, *(x for o in outlines for x in o)))
-
-    def t3(v):
-        return mx.concatenate([mx.broadcast_to(v, (n,) + v.shape[1:])] * 3, axis=0)
-    A, B = (mx.concatenate([mx.broadcast_to(o[j], (n, 1)) for o in outlines],
-                           axis=0) for j in (0, 1))
-    a, b, cth, sth = (t3(v) for v in (a, b, cth, sth))
-    if ecc is None:
-        cA = contact_offsets(A, a, b)
-    else:
-        k, h = t3(k), t3(h)
-        ecc = (t3(ecc[0]), tuple(t3(c) for c in ecc[1]))
-        cA = contact_offsets_anchored(A, a, b, k, h, ecc[0], consts=ecc[1])
-    lo, hi = cA[0], cA[3]
-    pad = 0.02 * (hi - lo) + 1e-9
-    ph, ok = _outline_kinks(a, b, ecc, A, B, cth, sth, (lo - pad, hi + pad), dt)
-    out = mx.split(mx.where(ok, ph, mx.inf), 3, axis=0)
-    return sg(mx.sort(mx.concatenate(out, axis=-1), axis=-1))
+        if consts is not None:
+            consts = _stack3(tuple(sg(c) for c in consts), n)
+        kk = _large_kinks(a, b, r3, f3, theta, *(_stack3(sg(v), n) for v in (k, h, ci)),
+                          consts=consts)
+    return sg(_per_set(kk, n))
 
 
 def ring_kinks(a, b, r, f, theta, ring_in, ring_out, ring_f, k=None, h=None):
@@ -195,7 +162,7 @@ def _graph_kinks(a, b, r, f, theta, ring_in, ring_out, ring_f, k=None,
 
 def _tau_graph(tau, period, a, b, r, f, theta, ring_in, ring_out, ring_f,
                ring_tau, w2d, exp_time, mode, n_gl, n_sub, law, basis=False,
-               k=None, h=None, ew=False, kinks=None):
+               k=None, h=None, ew=False, kinks=None, k_split=None):
     """oblate_tau._tau_graph for a ringed planet; ``kinks`` the contact
     rule's (_graph_kinks), computed here if not given."""
     law = get_law(law)
@@ -238,21 +205,23 @@ def _tau_graph(tau, period, a, b, r, f, theta, ring_in, ring_out, ring_f,
         if kinks is None:
             kinks = _graph_kinks(a, b, r, f, theta, ring_in, ring_out, ring_f,
                                  k, h, ew)
+        if k_split is None:
+            k_split = _split_count(kinks, per1, exp_time, _K_RING)
         T, W = _exposure_nodes_kinks(tau, per1, exp_time, kinks, int(n_gl),
-                                     tau.dtype)
+                                     tau.dtype, k_split)
         Bc = mx.sum(inst(T, 2) * W[..., None], axis=-2)
     if basis:
         return Bc
     return combine_cols(Bc, w2d, law)
 
 
-def _nodes_per_time(exp_time, mode, n_gl, n_sub):
+def _nodes_per_time(exp_time, mode, n_gl, n_sub, k_split=_K_SPLIT):
     """Points the graph evaluates per time (``_tau_graph``'s exposure rule)."""
     if mode == M._INT_NONE or exp_time == 0.0:
         return 1
     if mode == M._INT_SUPER:
         return max(int(n_sub), 1)
-    return (_K_SPLIT + 1) * int(n_gl)
+    return (int(k_split) + 1) * int(n_gl)
 
 
 @fp64_on_cpu
@@ -303,14 +272,15 @@ def flux_dev_from_tau_ring(tau, period, a, b, r, f, theta, ring_in, ring_out,
         contact = mode not in (M._INT_NONE, M._INT_SUPER) and exp_time != 0.0
         kinks = (_graph_kinks(*pc[1:9], kh[0], kh[1], ew) if contact
                  else None)
+        ks = _split_count(kinks, pc[0], exp_time, _K_RING) if contact else _K_SPLIT
 
         def run(tt, rows):
             *p10, w, kk, hh, kn = rows
             return _tau_graph(tt, *p10, w, exp_time, mode, n_gl, n_sub, law,
-                              basis=basis, k=kk, h=hh, ew=ew, kinks=kn)
+                              basis=basis, k=kk, h=hh, ew=ew, kinks=kn, k_split=ks)
         with large_occultors(large):
             out = _in_blocks(run, tau2d, [*pc[:10], w2d, *kh, kinks],
-                             _nodes_per_time(exp_time, mode, n_gl, n_sub),
+                             _nodes_per_time(exp_time, mode, n_gl, n_sub, ks),
                              _RING_BLOCK)
     ok = _ring_ok(*pc[3:5], *pc[6:10])[:, None]
     out = mx.where(ok[..., None] if basis else ok, out, mx.nan)

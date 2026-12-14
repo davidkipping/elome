@@ -52,6 +52,7 @@ from .metal_hybrid import _law_tag
 __all__ = ["flux_dev_from_tau_ring_kernel"]
 
 _NKINK = 24                     # rings_tau: 3 outlines x _N_EVENTS
+_KSPLIT = 12                    # rings_tau._K_RING: split points per exposure
 
 
 # ---------------------------------------------------------------------------
@@ -663,17 +664,17 @@ _RG_LOADS = """    float ri  = riin[y];
 
 _RG_EDGES = """
     float t1 = tau0 - hw_exp, t2 = tau0 + hw_exp;
-    float edge[6]; float dedge[6];
+    float edge[KSPLIT + 2]; float dedge[KSPLIT + 2];
     edge[0] = t1;  dedge[0] = 1.0f;
-    edge[5] = t2;  dedge[5] = 1.0f;
+    edge[KSPLIT + 1] = t2;  dedge[KSPLIT + 1] = 1.0f;
     int n_iv = 1;
     {
         int ne = 0;
         for (int c = 0; c < NKINK; ++c) {
             float kt = ks[y * NKINK_U + (uint)c];
-            if (kt > t1 && kt < t2 && ne < 4) { edge[1 + ne] = kt; dedge[1 + ne] = 0.0f; ++ne; }
+            if (kt > t1 && kt < t2 && ne < KSPLIT) { edge[1 + ne] = kt; dedge[1 + ne] = 0.0f; ++ne; }
         }
-        for (int c = ne; c < 4; ++c) { edge[1 + c] = t2; dedge[1 + c] = 1.0f; }
+        for (int c = ne; c < KSPLIT; ++c) { edge[1 + c] = t2; dedge[1 + c] = 1.0f; }
         n_iv = 1 + ne;
     }
     int n_act = (mode == MODE_NONE || mode == MODE_SUPER) ? n_node : n_iv * ngl;
@@ -685,7 +686,7 @@ _RG_EDGES = """
 # One exposure's quadrature nodes are shared out over `npart` threads (x =
 # part * npts + point; the parts are summed outside). Only the nodes of the
 # n_iv non-empty sub-intervals are dealt out -- the contact split leaves the
-# rest empty unless four kinks fall in the exposure -- so a typical exposure
+# rest empty unless _KSPLIT kinks fall in the exposure -- so a typical exposure
 # costs each thread n_gl / npart evaluations. A ringed evaluation costs ~10x
 # an oblate one (~30x with its gradient), and a thread that ran all
 # 5 * n_gl of them held the GPU long enough for macOS to abort the command
@@ -714,6 +715,8 @@ def _ring_head():
 def _ring_body(body):
     s = _rep(body, MO._OB_HEAD, _ring_head())
     s = _rep(s, M._TAU_EDGES, _RG_EDGES)
+    # the contact rule's pieces: up to KSPLIT kinks split an exposure
+    s = _rep(s, "nsub : 5 * ngl);", "nsub : (KSPLIT + 1) * ngl);")
     return s
 
 
@@ -799,12 +802,13 @@ def _src(body, orbit, law, basis, vjp):
           .replace("NSLOT_C", f"{_nslot(law, orbit, basis)}u")
           .replace("NKINK_U", f"{_NKINK}u")
           .replace("NKINK", str(_NKINK))
+          .replace("KSPLIT", str(_KSPLIT))
           .replace("NTH_U", f"{nth}u")
           .replace("NTH", str(nth))
           .replace("NORB_I", str(M.NORB))
           .replace("NORB_C", f"{M.NORB}u"))
     for marker in ("ORB_", "TH_LIVE", "NTH", "NSLOT", "EVAL", "NACC", "NWS",
-                   "W_LOADS", "CT_LOAD", "NKINK"):
+                   "W_LOADS", "CT_LOAD", "NKINK", "KSPLIT"):
         assert marker not in s, f"unexpanded {marker} in ring tau kernel"
     return M._tau_src(s)
 
@@ -928,7 +932,7 @@ def flux_dev_from_tau_ring_kernel(tau2d, per_c, a_c, b_c, r_c, f_c, th_c, ri_c,
     """The fp32 kernel route of ``rings_tau.flux_dev_from_tau_ring``:
     canonical (n,) parameters in, (n, m) or (n, m, ncol) out. The kinks are
     rings_tau's (detached), as tau offsets, solved only for the contact
-    rule (``ring_kinks_kernel``, one thread per chain). T = 1 - exp(-tau / c)
+    rule (``ring_kinks_kernel``). T = 1 - exp(-tau / c)
     is formed here by MLX ops (autodiff chains it into ring_tau and ring_f)."""
     from .oblate_tau import _contact_kh, _orbit_consts
     from .rings import ring_opacity
@@ -961,141 +965,30 @@ def flux_dev_from_tau_ring_kernel(tau2d, per_c, a_c, b_c, r_c, f_c, th_c, ri_c,
 
 
 # ---------------------------------------------------------------------------
-# kinks: one thread per chain (rings_tau.ring_kinks)
+# kinks (rings_tau.ring_kinks)
 # ---------------------------------------------------------------------------
 #
-# The graph version is thousands of tiny MLX operations -- seconds a call
-# on the GPU -- so the kernel route finds its kinks here, by the same
-# scheme: the limb-crossing count of each outline sampled across its
-# window, every change bisected. The windows (the circumscribed circles'
-# contacts) come in.
-
-_RG_KINK_FN = r"""
-inline int rg_count(float phi, ORB_ARGS, float cth, float sth, float A,
-                    float B, bool circ) {
-    float X, Y, dXp, dYp, dXt[NTH], dYt[NTH];
-    bool front;
-    ORB_XYD
-    if (!front) return 0;
-    float x0 = X * cth + Y * sth, y0 = -X * sth + Y * cth;
-    float tmp[4];
-    return rg_limb(x0, y0, A, B, circ, tmp);
-}
-"""
-
-_RG_KINK_SRC = """
-    uint y = thread_position_in_grid.x;
-    if (y >= (uint)nchain) return;
-    float av = ain[y];
-ORB_LOAD
-    float r = rin[y], fl = fin[y], th = thin[y];
-    float ri = riin[y], ro = roin[y], cr = crin[y];
-    float sth = metal::precise::sin(th), cth = metal::precise::cos(th);
-    float sqf = metal::precise::sqrt(1.0f - fl);
-    bool pc = fl < OB_FSW, ec = (1.0f - cr) < OB_FSW;
-    float A[3] = {pc ? r : r / sqf, ri * r, ro * r};
-    float B[3] = {pc ? r : r * sqf, ec ? ri * r : ri * r * cr, ec ? ro * r : ro * r * cr};
-    bool circ[3] = {pc, ec, ec};
-    float ev[NKINK];
-    int nk = 0;
-    for (int ol = 0; ol < 3; ++ol) {
-        float lo = st[6u * y + 2u * (uint)ol], hi = st[6u * y + 2u * (uint)ol + 1u];
-        float pad = 0.02f * (hi - lo) + 1e-6f;
-        lo -= pad; hi += pad;
-        int prev = rg_count(lo, ORB_PASS, cth, sth, A[ol], B[ol], circ[ol]);
-        float pprev = lo;
-        int ne = 0;
-        for (int s = 1; s < NSAMPLE; ++s) {
-            float ph = lo + (hi - lo) * (float)s / (float)(NSAMPLE - 1);
-            int c = rg_count(ph, ORB_PASS, cth, sth, A[ol], B[ol], circ[ol]);
-            if (c != prev && ne < NEVENT) {
-                float a = pprev, b = ph;
-                for (int it = 0; it < NBISECT; ++it) {
-                    float m = 0.5f * (a + b);
-                    if (rg_count(m, ORB_PASS, cth, sth, A[ol], B[ol], circ[ol]) == prev) a = m;
-                    else b = m;
-                }
-                ev[nk++] = 0.5f * (a + b);
-                ++ne;
-            }
-            prev = c; pprev = ph;
-        }
-    }
-    rg_sort(ev, nk);
-    for (int q = 0; q < NKINK; ++q)
-        out[(uint)NKINK * y + (uint)q] = (q < nk) ? ev[q] : INFINITY;
-"""
-
-
-def _kink_kernel(law, orbit):
-    from .rings_tau import _N_BISECT, _N_EVENTS, _N_SAMPLE
-    law = get_law(law)
-    key = ("ring-kinks", law.definition, orbit)
-    if key not in M._kernels:
-        plug = MO._OB_CONTACT_ORBITS[orbit]
-
-        def fill(src):
-            src = (src.replace("ORB_ARGS", plug["args"])
-                      .replace("ORB_PASS", plug["pass_"])
-                      .replace("ORB_XYD", plug["xyd"])
-                      .replace("ORB_LOAD\n", plug["load"])
-                      .replace("NSAMPLE", str(_N_SAMPLE))
-                      .replace("NEVENT", str(_N_EVENTS))
-                      .replace("NBISECT", str(_N_BISECT[mx.float32]))
-                      .replace("NKINK", str(_NKINK))
-                      .replace("NTH", str(plug["nth"]))
-                      .replace("NORB_I", str(M.NORB))
-                      .replace("NORB_C", f"{M.NORB}u"))
-            for k, v in MO._OB_CONST.items():
-                src = src.replace(k, v)
-            for marker in ("ORB_", "NSAMPLE", "NEVENT", "NBISECT", "NKINK", "NTH", "NORB"):
-                assert marker not in src, f"unexpanded {marker} in ring kink kernel"
-            return src
-        hdr = M._HEADER + M._phot_header()
-        if orbit == "ecc":
-            hdr += M._ecc_header() + M._subst(MO._OB_ECC_FN.replace("SOLVE", M._SOLVE))
-        hdr += M._subst(MO._OB_ORBIT_FN) + MO._ob_header(law) + _rg_header(law)
-        hdr += M._subst(fill(_RG_KINK_FN))
-        M._kernels[key] = mx.fast.metal_kernel(
-            name=f"mp_rkinks_{_law_tag(law)}_{orbit}",
-            input_names=["ain"] + plug["inputs"] + ["rin", "fin", "thin", "riin",
-                                                    "roin", "crin", "st", "nchain"],
-            output_names=["out"], header=hdr, source=M._subst(fill(_RG_KINK_SRC)))
-    return M._kernels[key]
-
+# Each outline is an oblate one (rings_tau._outlines), so the kernel route
+# finds its kinks with metal_oblate's kink kernel on the three outlines
+# stacked as one (3 n,) chain: one thread per outline and coarse gap.
 
 def ring_kinks_kernel(law, a, b, r, f, theta, ring_in, ring_out, ring_f, k=None,
                       h=None, ci=None, consts=None):
-    """``rings_tau._ring_kinks`` in one fp32 kernel launch: (n, 24) kink
-    phases, sorted, +inf in unused slots; detached."""
-    from .exposure import contact_offsets
-    from .rings import ring_axes
+    """``rings_tau._ring_kinks`` by ``metal_oblate.large_kinks_kernel``:
+    (n, 24) kink phases, sorted, +inf in unused slots; detached. ``law`` is
+    unused (the kinks are the outlines')."""
+    from .rings_tau import _outlines, _per_set, _stack3
     sg = mx.stop_gradient
-    a, b, r, f, theta, ring_in, ring_out, ring_f = (
-        sg(v) for v in (a, b, r, f, theta, ring_in, ring_out, ring_f))
-    n = a.shape[0]
-    planet, edges = ring_axes(r, f, ring_in, ring_out, ring_f)
+    r3, f3, n = _outlines(*(sg(v) for v in (r, f, ring_in, ring_out, ring_f)))
+    a, b, theta = (_stack3(sg(v), n) for v in (a, b, theta))
     if k is None:
-        orbit, shape = "circ", b
-        win = [contact_offsets(A, a, b) for A, _ in [planet] + edges]
+        kk = MO.large_kinks_kernel(a, b, r3, f3, theta)
     else:
-        from .anchored import anchor_constants, pack_orbit_constants
-        k, h, ci = (sg(v) for v in (k, h, ci))
-        consts = tuple(sg(c) for c in (anchor_constants(k, h) if consts is None else consts))
-        orbit, shape = "ecc", pack_orbit_constants(k, h, ci, consts=consts)
-        # the three outlines' windows in one launch, stacked (3 n,)
-        def t3(v):
-            return mx.concatenate([mx.broadcast_to(v, (n,))] * 3)
-        cs = M.contact_offsets_anchored_kernel(
-            mx.concatenate([mx.broadcast_to(A, (n,)) for A, _ in [planet] + edges]),
-            t3(a), t3(b), t3(k), t3(h), t3(ci), consts=tuple(t3(c) for c in consts))
-        win = [[cs[j * n:(j + 1) * n, i] for i in range(4)] for j in range(3)]
-    st = mx.stack([mx.broadcast_to(c, (n,)) for w in win for c in (w[0], w[3])], axis=1)
-    out = _kink_kernel(law, orbit)(
-        inputs=[a, sg(shape), r, f, theta, ring_in, ring_out, 1.0 - ring_f, st, n],
-        output_shapes=[(n, _NKINK)], output_dtypes=[mx.float32],
-        grid=(n, 1, 1), threadgroup=(min(n, 64), 1, 1))[0]
-    return sg(out)
+        if consts is not None:
+            consts = _stack3(tuple(sg(c) for c in consts), n)
+        kk = MO.large_kinks_kernel(a, b, r3, f3, theta,
+                                   *(_stack3(sg(v), n) for v in (k, h, ci)), consts=consts)
+    return sg(_per_set(kk, n))
 
 
 # ---------------------------------------------------------------------------

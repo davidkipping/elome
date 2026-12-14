@@ -76,12 +76,18 @@ ring edge -- touches the stellar limb: first and last contact, the planet
 fully on the disc, and for a nearly edge-on ring the moments its outline
 goes from crossing the limb twice to four times and back. The contact
 rule ({doc}`../guides/exposures`) splits each exposure at the kinks that
-fall inside it (at most four), so it costs the same number of
-evaluations as for any other planet. On a nearly edge-on ring that
-crosses the limb four times, it agrees with supersampling extrapolated to
+fall inside it. Most exposures hold four at most, and cost the same
+number of evaluations as for any other planet. A nearly edge-on ring can
+crowd up to ten into one long exposure, and the exposure is then split at
+each of them (up to twelve). On the GPU only the pieces that exist are
+evaluated; the float64 graph sizes every exposure's split to the most
+that any one of them holds. On a nearly edge-on ring that crosses the
+limb four times, the rule agrees with supersampling extrapolated to
 infinitely many points to $2\times10^{-7}$ at `n_gl = 5` (the sampler API's default), and
-to $2\times10^{-9}$ at `n_gl = 20`. Uniform supersampling, by contrast,
-converges only as $1/N$ across a kink.
+to $2\times10^{-9}$ at `n_gl = 20`. With ten kinks in one 30-minute
+exposure it agrees with a converged reference to $6\times10^{-7}$ at
+`n_gl = 5`. Uniform supersampling, by contrast, converges only as $1/N$
+across a kink.
 
 The kinks are available directly, as offsets in orbital phase
 $\phi = 2\pi(t - t_0)/P$ from mid-transit:

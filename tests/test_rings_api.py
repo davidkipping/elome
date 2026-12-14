@@ -108,6 +108,90 @@ def test_kinks_are_where_the_outlines_touch_the_limb():
     assert np.allclose(np.sort(k[np.isfinite(k)]), np.sort(want), atol=1e-10)
 
 
+# (a, b, r, f, theta, ring_in, ring_out, ring_f): nearly edge-on rings
+RING_HARD = {
+    # the inner edge: 0 -> 2 -> 4 -> 2 -> 0 inside one coarse sample step
+    "brief-four": (12.0608, 0.3026, 0.0853, 0.0, 1.8387, 1.5851, 2.4951, 0.973),
+    # near-symmetric: pairs of kinks closer than the old 48-sample step
+    "near-symmetric": (18.0246, 0.0027, 0.1264, 0.0714, 1.7493, 1.1113, 2.722, 0.9814),
+    # up to ten kinks in one 0.02 d exposure
+    "crowded": (19.4666, 0.0584, 0.1831, 0.0, 1.4415, 1.0901, 2.768, 0.9829),
+}
+
+
+def _ring_ref_kinks(case):
+    """Every outline's kinks by test_large_outline's numpy scan: each is an
+    oblate outline of radius sqrt(A B) and flattening 1 - B / A."""
+    import test_large_outline as TL
+    a, b, r, f, th, ri, ro, rf = RING_HARD[case]
+    q = math.sqrt(1.0 - rf)
+    ks = [TL._ref_kinks_at(a, b, re, fe, th)
+          for re, fe in ((r, f), (ri * r * q, rf), (ro * r * q, rf))]
+    return np.sort(np.concatenate(ks))
+
+
+@pytest.mark.parametrize("finder", ["graph64", "graph32", "kernel"])
+@pytest.mark.parametrize("case", list(RING_HARD))
+def test_ring_kinks_between_samples(case, finder):
+    """The brief stretches of four crossings a nearly edge-on ring edge
+    makes, which a fixed sampling steps over, found by every route."""
+    if finder == "kernel" and not el.metal_available():
+        pytest.skip("needs Metal")
+    ref = _ring_ref_kinks(case)
+    dt = mx.float64 if finder == "graph64" else mx.float32
+    with mx.stream(mx.cpu if dt == mx.float64 else mx.gpu):
+        v = [mx.array([x], dtype=dt) for x in RING_HARD[case]]
+        if finder == "kernel":
+            from elome.hybrid import HYBRID5
+            from elome.metal_rings import ring_kinks_kernel
+            got = ring_kinks_kernel(HYBRID5, *v)
+        else:
+            got = rings_tau.ring_kinks(*v)
+        got = np.asarray(got, np.float64)[0]
+    got = got[np.isfinite(got)]
+    assert len(got) == len(ref), (got, ref)
+    assert np.abs(got - ref).max() < (2e-6 if dt == mx.float64 else 2e-5)
+
+
+@pytest.mark.parametrize("dt", [mx.float64, mx.float32], ids=["graph", "kernel"])
+def test_ring_exposures_with_a_crowd_of_kinks(dt):
+    """RING_HARD["crowded"] under the contact rule, against Gauss-Legendre
+    (40 nodes a piece) on the instantaneous curve split at every
+    independently found kink: an exposure holding more kinks than it split
+    at was off by 1e-5 at n_gl = 10."""
+    if dt == mx.float32 and not el.metal_available():
+        pytest.skip("needs Metal")
+    from elome.exposure import gauss_legendre
+    a, b, r, f, th, ri, ro, rf = RING_HARD["crowded"]
+    kw = dict(limb_dark="hybrid5", u=W5, theta=th, f=f, ring_in=ri, ring_out=ro,
+              ring_f=rf, ring_tau=0.6)
+    kt = _ring_ref_kinks("crowded") * PER / (2 * math.pi)
+    j = int(np.argmax([np.sum((kt >= k) & (kt < k + EXP)) for k in kt]))
+    tau = np.linspace(kt[j] - 0.3 * EXP, kt[j] + 1.3 * EXP, 25)   # the crowd
+    xg, wg = gauss_legendre(40)
+    nodes, weights = [], []
+    for t in tau:
+        e = np.concatenate([[t - EXP / 2], kt[(kt > t - EXP / 2) & (kt < t + EXP / 2)],
+                            [t + EXP / 2]])
+        mid, hw = 0.5 * (e[1:] + e[:-1]), 0.5 * (e[1:] - e[:-1])
+        nodes.append((mid[:, None] + hw[:, None] * xg).ravel())
+        weights.append((hw[:, None] * wg).ravel() / EXP)
+    inst = np.array(el.flux_dev_from_tau(np.concatenate(nodes), PER, a, b, r, **kw))
+    ref = np.add.reduceat(inst * np.concatenate(weights),
+                          np.cumsum([0] + [w.size for w in weights[:-1]]))
+    assert max(np.sum((kt > t - EXP / 2) & (kt < t + EXP / 2)) for t in tau) > 4
+    if dt == mx.float64:
+        got = np.array(el.flux_dev_from_tau(tau, PER, a, b, r, exp_time=EXP, n_gl=10, **kw))
+        tol = 2e-6
+    else:
+        with mx.stream(mx.gpu):
+            got = np.array(el.flux_dev_from_tau(mx.array(tau.astype(np.float32)), PER, a, b,
+                                                r, exp_time=EXP, n_gl=10, **kw), np.float64)
+        tol = 4e-6
+    assert -ref.min() > 1e-4
+    assert np.abs(got - ref).max() < tol
+
+
 def test_theta_is_in_degrees_and_matches_flux_dev_from_tau():
     p = P(theta=35.0)
     got = el.TransitModel(p, T, dtype=mx.float64).light_curve(p)
@@ -235,6 +319,9 @@ def test_long_grids_are_evaluated_in_blocks(pkw, mkw, monkeypatch):
     m = el.TransitModel(p, T, **{"dtype": mx.float64, **mkw})
     m._view = lambda *a, **k: None          # every time, as a long dense grid
     sets = [p, P(**{**pkw, "ring_f": 0.9, "ring_tau": 0.3, "theta": 80.0})]
+    # the split held at four (the second set crowds more kinks into an
+    # exposure, which would split it further: more nodes, smaller blocks)
+    monkeypatch.setattr(rings_tau, "_K_RING", 4)
     whole, whole_sets = m.light_curve(p), m.light_curves(sets)
     nodes = 5 * 2 if mkw.get("integration") == "contact" else 1
     monkeypatch.setattr(rings_tau, "_RING_BLOCK", 50 * nodes)

@@ -465,6 +465,38 @@ def test_exposures_across_a_brief_stretch_of_four_crossings():
     assert np.abs(got - np.array(ref)).max() < 1e-9
 
 
+@pytest.mark.parametrize("dt", [mx.float64, mx.float32], ids=["graph", "kernel"])
+def test_exposures_holding_every_kink(dt):
+    """An exposure longer than the whole event (a planet transiting a white
+    dwarf in minutes): HARD_KINKS["near-symmetric"]'s eight kinks in one
+    window, against Gauss-Legendre on the oracle split at all of them.
+    Split at the earliest four only, the rest cost 1.6e-5 at 40 nodes."""
+    if dt == mx.float32 and not GPU:
+        pytest.skip("needs Metal")
+    a, b, r, f, theta = HARD_KINKS["near-symmetric"]
+    kt = _ref_kinks_at(a, b, r, f, theta) * P / (2 * math.pi)
+    e = 1.2 * (kt[-1] - kt[0])
+    tau = np.linspace(-0.3, 0.3, 13) * e
+    inc = math.acos(b / a)
+    xg, wg = np.polynomial.legendre.leggauss(40)
+    ref = []
+    for t in tau:
+        lo, hi = t - 0.5 * e, t + 0.5 * e
+        edges = [lo] + [k for k in kt if lo < k < hi] + [hi]
+        tot = 0.0
+        for e0, e1 in zip(edges[:-1], edges[1:]):
+            xs = 0.5 * (e0 + e1) + 0.5 * (e1 - e0) * xg
+            tot += 0.5 * (e1 - e0) * wg @ reference_curve(xs, "hybrid5", r, f, theta, inc, a=a)
+        ref.append(tot / e)
+    kw = dict(f=f, theta=theta, limb_dark="hybrid5", u=W["hybrid5"], exp_time=e,
+              integration="contact", n_gl=40)
+    with mx.stream(mx.cpu if dt == mx.float64 else mx.gpu):
+        tt = F64(tau) if dt == mx.float64 else mx.array(tau.astype(np.float32))
+        got = np.asarray(el.flux_dev_from_tau(tt, P, a, b, r, **kw), np.float64)
+    assert np.sum((kt > tau[6] - 0.5 * e) & (kt < tau[6] + 0.5 * e)) == 8
+    assert np.abs(got - np.array(ref)).max() < (1e-9 if dt == mx.float64 else 2e-6)
+
+
 # ---------------------------------------------------------------------------
 # secondary eclipses
 # ---------------------------------------------------------------------------
@@ -679,7 +711,8 @@ def test_small_planets_keep_their_kernel_sources():
             assert "ob_cols_lg" not in src and "ob_cols_bd_lg" not in src
             assert "ob_cols" not in src or "_lg(" not in src
             big_src = MO._src(body, orbit, "hybrid5", False, vjp, True)
-            assert "ne < 4" in big_src and "ne < 4" not in src
+            # the contact rule splits at every kink (_LG_EDGES)
+            assert "edge[8 + 2]" in big_src and "edge[8 + 2]" not in src
 
 
 @pytest.mark.skipif(not GPU, reason="needs Metal")
@@ -772,8 +805,9 @@ def test_small_planets_keep_their_eclipse_kernel_sources():
             assert "_lg(" not in MO._ecl_ob_src(body, orbit)
             assert "_lg(" in MO._ecl_ob_src(body, orbit, True)
         for body in (MO._ECL_OB_C_FWD, MO._ECL_OB_C_VJP):
-            assert "ne < 4" in MO._ecl_ob_c_src(body, orbit, True)
-            assert "ne < 4" not in MO._ecl_ob_c_src(body, orbit)
+            assert "edge[8 + 2]" in MO._ecl_ob_c_src(body, orbit, True)
+            assert "iv < 9" in MO._ecl_ob_c_src(body, orbit, True)
+            assert "edge[8 + 2]" not in MO._ecl_ob_c_src(body, orbit)
             # the skip reads the kinks, not the transit's four contacts
             assert "sfull" in MO._ecl_ob_c_src(body, orbit, True)
             assert "cs[y * 4u" not in MO._ecl_ob_c_src(body, orbit, True)

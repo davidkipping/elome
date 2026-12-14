@@ -1955,21 +1955,22 @@ _TRI_TH = ("            for (int k = 0; k < NTH; ++k) a_th[k] += w * "
 
 
 # The contact rule for an outline beyond the two-crossing domain splits each
-# exposure at the earliest four of its kinks inside it (oblate_tau.
-# _large_kinks, as tau offsets; +inf in unused slots), as the graph's
-# _exposure_nodes_kinks.
+# exposure at every one of its kinks inside it (oblate_tau._large_kinks, as
+# tau offsets; +inf in unused slots), up to all NKINK of them, as the graph's
+# _exposure_nodes_kinks with _split_count's split. The pieces after the
+# last kink are empty, and a node of zero weight is never evaluated.
 _LG_EDGES = """
     float t1 = tau0 - hw_exp, t2 = tau0 + hw_exp;
-    float edge[6]; float dedge[6];
+    float edge[NKINK + 2]; float dedge[NKINK + 2];
     edge[0] = t1;  dedge[0] = 1.0f;
-    edge[5] = t2;  dedge[5] = 1.0f;
+    edge[NKINK + 1] = t2;  dedge[NKINK + 1] = 1.0f;
     {
         int ne = 0;
         for (int c = 0; c < NKINK; ++c) {
             float kt = cs[y * NKINK_U + (uint)c];
-            if (kt > t1 && kt < t2 && ne < 4) { edge[1 + ne] = kt; dedge[1 + ne] = 0.0f; ++ne; }
+            if (kt > t1 && kt < t2) { edge[1 + ne] = kt; dedge[1 + ne] = 0.0f; ++ne; }
         }
-        for (int c = ne; c < 4; ++c) { edge[1 + c] = t2; dedge[1 + c] = 1.0f; }
+        for (int c = ne; c < NKINK; ++c) { edge[1 + c] = t2; dedge[1 + c] = 1.0f; }
     }
 """
 
@@ -2014,8 +2015,11 @@ def _src(body: str, orbit: str, law, basis: bool, vjp: bool,
     if large:
         from .oblate_tau import _N_EVENTS
         assert body.count(M._TAU_EDGES) == 1
+        assert body.count("nsub : 5 * ngl);") == 1
         body = body.replace(M._TAU_EDGES, _LG_EDGES.replace(
             "NKINK_U", f"{_N_EVENTS}u").replace("NKINK", str(_N_EVENTS)))
+        # a piece per kink, up to all of them (_LG_EDGES)
+        body = body.replace("nsub : 5 * ngl);", f"nsub : {_N_EVENTS + 1} * ngl);")
     nth = plug["nth"]
     nw = 0 if basis else get_law(law).n_w
     if plug.get("tidal") and vjp:
@@ -2294,6 +2298,13 @@ inline int ob_lg_at(float phi, ORB_ARGS, float A, float B, float cth,
     int n = ob_lg_cross(x0, y0, A, min(B, A * (1.0f - OB_FSW)), D);
     return front ? n : 0;
 }
+// a sample of Delta (d1, between d0 and d2) at an extremum near enough
+// zero, against the steps beside it, to hide a stretch of other count
+inline bool ob_lg_risky(float d0, float d1, float d2) {
+    float dl = d1 - d0, dr = d2 - d1;
+    float stp = max(fabs(dl), fabs(dr));
+    return dl * dr <= 0.0f && stp > 0.0f && fabs(d1) <= 2.0f * stp;
+}
 """
 
 # One thread per chain and coarse gap (oblate_tau._large_kinks, written for
@@ -2348,7 +2359,11 @@ ORB_LOAD
     float lp[NLEV][NFINE + 1], lD[NLEV][NFINE + 1];
     int lc[NLEV][NFINE + 1], idx[NLEV];
     int level = -1;
-    bool refine = chg[0] || chg[1] || chg[2];
+    // and the gap beside an extremum of Delta near enough zero to hide a
+    // stretch: a gap may hold several, of which golden section finds one
+    bool rk = (g >= 1u && ob_lg_risky(cD[0], cD[1], cD[2]))
+              || (g + 1u < (uint)NGAP && ob_lg_risky(cD[1], cD[2], cD[3]));
+    bool refine = chg[0] || chg[1] || chg[2] || rk;
     bool done = false;
     float np_ = cp[2], nD = cD[2];
     int nc = cc[2];
@@ -2378,6 +2393,9 @@ ORB_LOAD
             for (int q = max(i - 1, 0); q <= min(i + 1, NFINE - 1); ++q)
                 act = act || lc[level][q] != lc[level][q + 1]
                       || (lD[level][q] > 0.0f) != (lD[level][q + 1] > 0.0f);
+            act = act || (i >= 1 && ob_lg_risky(lD[level][i - 1], lD[level][i], lD[level][i + 1]))
+                  || (i + 2 <= NFINE
+                      && ob_lg_risky(lD[level][i], lD[level][i + 1], lD[level][i + 2]));
             if (act && level + 1 < NLEV) {
                 float pa = lp[level][i], pb = lp[level][i + 1];
                 ++level;
@@ -2399,9 +2417,8 @@ ORB_LOAD
         int bcl[3], bcr[3], nb = 0;
         if (nc != sc1) { bl[0] = sp1; br[0] = np_; bcl[0] = sc1; bcr[0] = nc; nb = 1; }
         if (ns >= 2 && next < NEXT) {
-            float dl = sD1 - sD0, dr = nD - sD1;
-            float stp = max(fabs(dl), fabs(dr));
-            if (dl * dr <= 0.0f && stp > 0.0f && fabs(sD1) <= 2.0f * stp) {
+            float dl = sD1 - sD0;
+            if (ob_lg_risky(sD0, sD1, nD)) {
                 ++next;
                 float sg = (dl >= 0.0f) ? 1.0f : -1.0f;
                 float a_ = sp0, b_ = np_;
@@ -2890,6 +2907,9 @@ def _ecl_ob_src(body: str, orbit: str, large: bool = False) -> str:
             for old, new in ((M._TAU_EDGES, _LG_EDGES), (M._TAU_SKIP, _LG_SKIP)):
                 body = body.replace(old, new.replace(
                     "NKINK_U", f"{_N_EVENTS}u").replace("NKINK", str(_N_EVENTS)))
+            assert body.count("for (int iv = 0; iv < 5; ++iv)") == 1
+            body = body.replace("for (int iv = 0; iv < 5; ++iv)",
+                                f"for (int iv = 0; iv < {_N_EVENTS + 1}; ++iv)")
     nth = plug["nth"]
     s = body.replace("ORB_LOAD\n", plug["load"]).replace("ECL_NODE", _ECL_NODE)
     s = re.sub(r"ORB_XYD\((\w+)\)", lambda m: plug["xyd"].replace("TT", m.group(1)), s)
