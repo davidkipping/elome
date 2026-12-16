@@ -3,6 +3,16 @@
 All notable changes to Elómë. Versioning: semantic-ish (MAJOR.MINOR.PATCH);
 every release is tagged `vX.Y.Z` in git.
 
+## [0.27.2] — 2026-12-16
+
+### Changed
+- **`moon_advance`'s box is fixed in vernier coordinates.**
+  `make_transit_target(..., moon_period_coords="vernier")` now refuses a
+  `bounds` entry for `moon_advance`. A box narrower than [0, 1) would cut
+  the moon period's prior into separate intervals, one per plateau,
+  instead of keeping it uniform over one range. Bound the period with
+  `bounds={"moon_orbits": (n_lo, n_hi)}`.
+
 ## [0.27.1] — 2026-12-16
 
 ### Documentation

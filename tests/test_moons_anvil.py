@@ -359,6 +359,9 @@ def test_vernier_bounds_are_checked():
     with pytest.raises(ValueError, match="unknown parameter"):
         _target(moon_period_coords="vernier", bounds={"moon_orbits": (10, 20),
                                                      "moon_p_off": (-0.1, 0.1)})
+    with pytest.raises(ValueError, match="moon_advance's box is fixed"):
+        _target(moon_period_coords="vernier", bounds={"moon_orbits": (10, 20),
+                                                     "moon_advance": (0.2, 0.8)})
     with pytest.raises(ValueError, match="moon_period_coords"):
         transit_param_names(moon_period_coords="vernier")
     with pytest.raises(ValueError, match="moon_period_coords"):

@@ -1087,7 +1087,8 @@ def make_transit_target(t, y, yerr, t0_guess, period_guess,
             period's aliases into neighbouring plateaus
             (``VernierMoonPeriod``). Give ``bounds={"moon_orbits": (n_lo,
             n_hi)}``, whole numbers (``vernier_moon_period`` from a period
-            range). The prior stays uniform in the moon's period. FOR
+            range); ``moon_advance``'s box is fixed at [0, 1). The prior
+            stays uniform in the moon's period. FOR
             GRADIENT-FREE SAMPLERS ONLY (ensemble, SMC, nested sampling):
             the target is marked ``supports_grad=False``.
     """
@@ -1125,6 +1126,11 @@ def make_transit_target(t, y, yerr, t0_guess, period_guess,
                                 moon_period_coords=moon_period_coords)
     eclipse = transittype != "primary"
     vernier = moon_period_coords == "vernier"
+    if vernier and "moon_advance" in (bounds or {}):
+        raise ValueError("moon_advance's box is fixed at [0, 1): a narrower one "
+                         "would cut the moon's period prior into separate "
+                         "intervals, one per plateau; bound the period with "
+                         "bounds={'moon_orbits': (n_lo, n_hi)} instead")
     if vernier and "moon_orbits" not in (bounds or {}):
         raise ValueError("moon_period_coords='vernier' needs bounds={'moon_orbits': "
                          "(n_lo, n_hi)}, whole numbers of moon orbits per planet "

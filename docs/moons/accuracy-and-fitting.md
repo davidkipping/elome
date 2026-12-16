@@ -175,7 +175,9 @@ vector, by `moon_advance` and `moon_orbits`.
   `bounds={"moon_orbits": (n_lo, n_hi)}`, whole numbers;
   `elome.anvil.vernier_moon_period` gives them from a range of periods.
   The box reaches at most one alias spacing beyond that range at each
-  end.
+  end. `moon_advance`'s box is fixed at $[0, 1)$, and
+  `make_transit_target` refuses a narrower one: it would cut the period's
+  prior into separate intervals, one per plateau.
 - **Why gradient-free.** Rounding $n$ down makes the likelihood piecewise
   constant in `moon_orbits`, with a step between plateaus. A gradient sees
   neither the plateaus nor the steps. Measured on the case below, ChEES
