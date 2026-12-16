@@ -3,6 +3,18 @@
 All notable changes to Elómë. Versioning: semantic-ish (MAJOR.MINOR.PATCH);
 every release is tagged `vX.Y.Z` in git.
 
+## [0.27.1] — 2026-12-16
+
+### Documentation
+- **Which sampler for a moon's period in vernier coordinates.** The moon
+  fitting page now recommends anvil's flow mode: train a flow on the
+  vernier target and run the ensemble sampler in its coordinates, with an
+  example. Without a flow, stretch and differential-evolution moves mixed
+  half and half reached R-hat 1.14 in 40,000 iterations on the page's
+  test case, against 1.21 with stretch moves alone. For the evidence,
+  anvil's SMC weights the aliases correctly but its ln Z varied by about
+  one nat between seeds.
+
 ## [0.27.0] — 2026-12-16
 
 ### Added

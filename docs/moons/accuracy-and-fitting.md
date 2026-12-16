@@ -213,3 +213,37 @@ also defeats anvil's flow mode, whose importance efficiency on it is below
 efficiency 0.36), and sampling in its coordinates is the fastest route
 here.
 
+### Which sampler
+
+**Recommended: anvil's flow mode.** Train a flow on the vernier target,
+then run the ensemble sampler in the flow's coordinates. Read the flow's
+report before sampling: it warns when the fit is poor.
+
+```python
+import anvil
+from anvil.kernels.ensemble import EnsembleKernel, StretchMove
+
+flow = anvil.flow.train(tt.target, compile_step=False)
+print(flow.report)
+ft = flow.wrap(tt.target)
+res = anvil.run(EnsembleKernel(ft, moves=[(StretchMove(), 1.0)]), ft,
+                flow.start(512), n_warmup=500, n_samples=2000, thin=5,
+                compile_step=False)
+moon_per = tt.moon_periods(tt.transform.model_np(res.get_chain(flat=True)))
+```
+
+`res.get_chain()` returns draws in the target's own coordinates, as a
+plain run does.
+
+- **Without a flow,** for a short fit where training is not worth its
+  minutes, run the ensemble sampler directly with stretch and
+  differential-evolution moves mixed half and half,
+  `moves=[(StretchMove(), 0.5), (DEMove(), 0.5)]`. On the case above it
+  reached R-hat 1.14 and 2,600 effective samples after 40,000
+  iterations, against 1.21 and 1,800 with stretch moves alone. The slow directions are the planet's $b$, $a$ and
+  $r$, not the aliases.
+- **For the evidence,** anvil's SMC puts the right weight on each alias,
+  but its $\ln Z$ differed by about one nat between seeds on this case.
+  Compare models with several seeds, or with a nested sampler.
+- **Not ChEES-HMC,** nor any other gradient-based sampler (see the
+  warning above).
