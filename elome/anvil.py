@@ -49,7 +49,8 @@ __all__ = ["make_quad_transit_flux", "make_target", "QuadTransitTarget",
            "PenalizedLogLike", "PARAM_NAMES", "PARAM_NAMES_ECC",
            "make_transit_target", "TransitTarget", "DEFAULT_BOUNDS",
            "make_hybrid_transit_flux", "transit_param_names",
-           "make_eclipse_flux", "make_moon_transit_flux"]
+           "make_eclipse_flux", "make_moon_transit_flux",
+           "VernierMoonPeriod", "vernier_moon_period"]
 
 PARAM_NAMES = ["t0_off", "p_off", "r", "b", "a", "q1", "q2", "df0"]
 
@@ -157,13 +158,15 @@ _HYBRID_LAWS = ("hybrid2", "hybrid4", "hybrid5")
 _SPOT_FIELDS = ("lon", "sinlat", "rad", "contrast")
 _MOON_NAMES = ("moon_r", "moon_a", "moon_p_off", "moon_q", "cos_moon_inc",
                "moon_node", "moon_phase")
+_MOON_PERIOD_COORDS = ("offset", "vernier")
 _DEG = math.pi / 180.0
 
 
 def transit_param_names(limb_dark: str = "quadratic", eccentric: bool = False,
                         n_spots: int = 0, transittype: str = "primary",
                         timing: str = "transit", moon: bool = False,
-                        moon_eccentric: bool = False) -> list:
+                        moon_eccentric: bool = False,
+                        moon_period_coords: str = "offset") -> list:
     """The model-space parameter vector's names, in order, for
     ``make_transit_target``'s options:
 
@@ -194,7 +197,9 @@ def transit_param_names(limb_dark: str = "quadratic", eccentric: bool = False,
     planet's, cos of its orbit's sky inclination (isotropic with the node
     uniform), the node and its phase at t0 in degrees (``TransitParams``'
     moon fields), and with ``moon_eccentric`` its (sqrt(e) cos w, sqrt(e)
-    sin w)."""
+    sin w). With ``moon_period_coords="vernier"`` the period's offset
+    ``moon_p_off`` is replaced, in its place, by ``moon_advance`` and
+    ``moon_orbits`` (``VernierMoonPeriod``)."""
     if transittype not in ("primary", "secondary", "both"):
         raise ValueError("transittype must be 'primary', 'secondary' or "
                          f"'both'; got {transittype!r}")
@@ -210,6 +215,11 @@ def transit_param_names(limb_dark: str = "quadratic", eccentric: bool = False,
                          "n_spots=0")
     if moon_eccentric and not moon:
         raise ValueError("moon_eccentric=True describes a moon: pass moon=True")
+    if moon_period_coords not in _MOON_PERIOD_COORDS:
+        raise ValueError(f"moon_period_coords must be one of "
+                         f"{_MOON_PERIOD_COORDS}; got {moon_period_coords!r}")
+    if moon_period_coords != "offset" and not moon:
+        raise ValueError("moon_period_coords= describes a moon: pass moon=True")
     if moon and (eclipse or int(n_spots)):
         raise ValueError("a moon is for a primary transit of an unspotted "
                          "star: transittype='primary', n_spots=0")
@@ -241,7 +251,11 @@ def transit_param_names(limb_dark: str = "quadratic", eccentric: bool = False,
     if n_spots:
         names += ["prot", "cos_istar", "lam"]
     if moon:
-        names += list(_MOON_NAMES)
+        moon_names = list(_MOON_NAMES)
+        if moon_period_coords == "vernier":
+            i = moon_names.index("moon_p_off")
+            moon_names[i:i + 1] = ["moon_advance", "moon_orbits"]
+        names += moon_names
         if moon_eccentric:
             names += ["moon_secosw", "moon_sesinw"]
     if eclipse:
@@ -375,11 +389,110 @@ def make_hybrid_transit_flux(period_ref: float, limb_dark: str = "hybrid4",
 # a planet with a moon
 # ---------------------------------------------------------------------------
 
+class VernierMoonPeriod:
+    """The moon's period in vernier coordinates (Hippke & Heller 2026,
+    arXiv:2612.24953): for gradient-free samplers only.
+
+    The light curve fixes the moon's phase only near each transit, so its
+    period aliases: periods that bring the moon back to nearly the same
+    phases at the observed transits fit nearly as well, a comb of narrow
+    modes about P_m^2 / P apart. Writing the number of moon orbits per
+    planet orbit as
+
+        nu = P / P_m = n + r + c,
+
+    with n = floor(``moon_orbits``) a whole number and r = ``moon_advance``
+    in [0, 1) the moon's phase advance per planet orbit (in turns), the
+    moon's phase at transit E is ``moon_phase`` + E r (mod 1) whatever n:
+    the aliases become neighbouring plateaus in n, which a sampler crosses
+    freely. ``moon_phase`` is already the phase at the reference transit.
+
+    The constant c = frac(P_ref / P_m,ref) - 1/2 puts the guessed period at
+    r = 1/2, so the seam of r (0 and 1 meet) lies opposite the guess. A
+    period whose phase advance is near 0 is then not cut in two.
+
+    The prior stays uniform in P_m: ``log_weight`` = log |dP_m / dr| =
+    log P - 2 log nu is added to the likelihood, and the period's box is
+    P / (n_hi + 1 + c) to P / (n_lo + c). The floor makes the likelihood
+    piecewise constant in ``moon_orbits``: its gradient is zero and its
+    plateaus step, so a gradient-based sampler (HMC, ChEES) cannot use
+    these coordinates. ``make_transit_target`` marks the target
+    ``supports_grad=False``.
+    """
+
+    def __init__(self, period_ref: float, moon_period_ref: float, n_lo: int,
+                 n_hi: int):
+        self.per_ref, self.mper_ref = float(period_ref), float(moon_period_ref)
+        self.nu_ref = self.per_ref / self.mper_ref
+        self.c = (self.nu_ref - math.floor(self.nu_ref)) - 0.5
+        self.n_ref = math.floor(self.nu_ref)        # floor(nu_ref - c)
+        self.n_lo, self.n_hi = int(n_lo), int(n_hi)
+
+    def _dnu(self, adv, orb, xp):
+        n = xp.clip(xp.floor(orb), self.n_lo, self.n_hi)
+        return (n - self.n_ref) + (adv - 0.5)        # nu - nu_ref, no cancellation
+
+    def moon_p_off(self, p_off, adv, orb):
+        """P / nu - P_m,ref, in the graph."""
+        dnu = self._dnu(adv, orb, mx)
+        return (p_off - self.mper_ref * dnu) / (self.nu_ref + dnu)
+
+    def log_weight(self, p_off, adv, orb):
+        """log |dP_m / d moon_advance|: keeps the prior uniform in P_m."""
+        dnu = self._dnu(adv, orb, mx)
+        return mx.log(self.per_ref + p_off) - 2.0 * mx.log(self.nu_ref + dnu)
+
+    def to_vernier(self, period, moon_per):
+        """(moon_advance, moon_orbits) of a planet and moon period (host,
+        float64); moon_orbits at the middle of its plateau."""
+        dnu = float(period) / float(moon_per) - self.nu_ref
+        k = math.floor(dnu + 0.5)
+        n = self.n_ref + k
+        if not self.n_lo <= n <= self.n_hi:
+            raise ValueError(f"moon_per={moon_per} has moon_orbits {n}, outside "
+                             f"its box [{self.n_lo}, {self.n_hi}]")
+        return dnu - k + 0.5, n + 0.5
+
+    def moon_period(self, p_off, adv, orb):
+        """The moon's period [days] (host, float64 numpy)."""
+        p_off, adv, orb = (np.asarray(z, np.float64) for z in (p_off, adv, orb))
+        dnu = self._dnu(adv, orb, np)
+        return (self.per_ref + p_off) / (self.nu_ref + dnu)
+
+    def period_box(self, period=None):
+        """The moon period's (min, max) [days] at planet period ``period``
+        (default the reference)."""
+        P = self.per_ref if period is None else float(period)
+        return P / (self.n_hi + 1 + self.c), P / (self.n_lo + self.c)
+
+
+def vernier_moon_period(period_guess, moon_period_guess, moon_per_min,
+                        moon_per_max) -> tuple:
+    """The ``moon_orbits`` bounds (n_lo, n_hi) whose box covers moon
+    periods from ``moon_per_min`` to ``moon_per_max`` (days), for
+    ``make_transit_target(..., moon_period_coords="vernier",
+    bounds={"moon_orbits": (n_lo, n_hi)})``. The box is whole plateaus,
+    so it reaches a little beyond the range asked for (at most one alias
+    spacing, about P_m^2 / P, at each end); ``TransitTarget.moon_period_box``
+    gives it exactly."""
+    lo, hi = float(moon_per_min), float(moon_per_max)
+    if not 0.0 < lo < hi:
+        raise ValueError("need 0 < moon_per_min < moon_per_max")
+    v = VernierMoonPeriod(period_guess, moon_period_guess, 1, 1)
+    n_lo = math.floor(float(period_guess) / hi - v.c)
+    n_hi = math.floor(float(period_guess) / lo - v.c)
+    if n_lo < 1:
+        raise ValueError("moon_per_max must be shorter than the planet's "
+                         "period (at least one moon orbit per planet orbit)")
+    return n_lo, n_hi
+
 def make_moon_transit_flux(period_ref: float, moon_period_ref: float,
                            limb_dark: str = "quadratic", eccentric: bool = False,
                            moon_eccentric: bool = False, exp_time: float = 0.0,
                            integration: str = "contact", n_gl: int = 5,
-                           n_sub: int = 1, large_occultor: bool = False):
+                           n_sub: int = 1, large_occultor: bool = False,
+                           moon_period_coords: str = "offset",
+                           moon_orbits=None):
     """Engine-contract batched model of a planet with a moon: v = (n_chains,
     d) with ``transit_param_names(limb_dark, eccentric, moon=True,
     moon_eccentric=moon_eccentric)`` and x = (3, m), the epoch-centered
@@ -400,6 +513,11 @@ def make_moon_transit_flux(period_ref: float, moon_period_ref: float,
 
     ``large_occultor``: whether r may exceed 1, as
     ``make_hybrid_transit_flux``'s.
+
+    ``moon_period_coords="vernier"`` samples the period as
+    (moon_advance, moon_orbits) instead of moon_p_off, with
+    ``moon_orbits=(n_lo, n_hi)`` its whole-number box: see
+    ``VernierMoonPeriod``. For gradient-free samplers only.
     """
     period_ref, moon_period_ref = float(period_ref), float(moon_period_ref)
     if not (math.isfinite(period_ref) and math.isfinite(moon_period_ref)
@@ -412,8 +530,17 @@ def make_moon_transit_flux(period_ref: float, moon_period_ref: float,
         raise ValueError("integration must be 'contact', 'supersample' or "
                          f"'none'; got {integration!r}")
     names = transit_param_names(limb_dark, eccentric, moon=True,
-                                moon_eccentric=moon_eccentric)
+                                moon_eccentric=moon_eccentric,
+                                moon_period_coords=moon_period_coords)
     col = {n: i for i, n in enumerate(names)}
+    vern = None
+    if moon_period_coords == "vernier":
+        if moon_orbits is None:
+            raise ValueError("moon_period_coords='vernier' needs moon_orbits="
+                             "(n_lo, n_hi)")
+        vern = VernierMoonPeriod(period_ref, moon_period_ref, *moon_orbits)
+    elif moon_orbits is not None:
+        raise ValueError("moon_orbits= is for moon_period_coords='vernier'")
     iq, n_q = col["q1"], sum(n[0] == "q" and n[1:].isdigit() for n in names)
     exp_time = float(exp_time)
     contact = exp_time > 0.0 and integration == "contact"
@@ -446,7 +573,8 @@ def make_moon_transit_flux(period_ref: float, moon_period_ref: float,
         P = dict(t0_off=v[:, 0], p_off=v[:, 1], per=period_ref + v[:, 1], a=a,
                  inc=mx.arccos(mx.clip(ci, -lim, lim)), ecc=ecc, rp=r,
                  rs=r * c("moon_r"), a_ps=r * c("moon_a"), q=c("moon_q"),
-                 m_off=c("moon_p_off"),
+                 m_off=(c("moon_p_off") if vern is None else vern.moon_p_off(
+                     v[:, 1], c("moon_advance"), c("moon_orbits"))),
                  moon_inc=mx.arccos(mx.clip(c("cos_moon_inc"), -lim, lim)),
                  node=c("moon_node") * _DEG, phase=c("moon_phase") * _DEG,
                  orbit=orbit, per_ref=period_ref, mper_ref=moon_period_ref)
@@ -743,11 +871,12 @@ DEFAULT_BOUNDS = {
     "tocc_off": (-0.5, 0.5), "fp": (0.0, 0.01),
     # a moon: the node's box holds a coplanar moon (node 0) and leaves out
     # its mirror (node + 180, phase + 180), which gives the same light
-    # curve; moon_p_off has no default box
+    # curve; moon_p_off has no default box, nor (vernier coordinates)
+    # moon_orbits
     "moon_r": (0.0, 1.0), "moon_a": (2.0, 100.0), "moon_q": (0.0, 0.2),
     "cos_moon_inc": (-1.0, 1.0), "moon_node": (-90.0, 90.0),
     "moon_phase": (-180.0, 180.0), "moon_secosw": (-0.95, 0.95),
-    "moon_sesinw": (-0.95, 0.95),
+    "moon_sesinw": (-0.95, 0.95), "moon_advance": (0.0, 1.0),
 }
 
 
@@ -789,6 +918,11 @@ class TransitTarget:
     timing: str = "transit"
     #: with a moon, its period's reference [days] (moon_p_off's origin)
     moon_period_ref: float | None = None
+    #: with a moon, how its period is sampled: "offset" (moon_p_off) or
+    #: "vernier" (moon_advance, moon_orbits; gradient-free samplers only)
+    moon_period_coords: str = "offset"
+    #: with vernier coordinates, the map (a ``VernierMoonPeriod``)
+    moon_vernier: object = None
 
     def model_params(self, t0, period, **kw):
         """Physical values -> the model-space vector the sampler uses.
@@ -796,7 +930,9 @@ class TransitTarget:
         Handles the offset parameters so callers never have to remember
         which reference is subtracted from what. ``t0`` is the sampled
         event's mid-time: mid-occultation for ``timing="occultation"``.
-        With a moon, ``moon_per=`` (days) gives ``moon_p_off``.
+        With a moon, ``moon_per=`` (days) gives ``moon_p_off``, or in
+        vernier coordinates ``moon_advance`` and ``moon_orbits`` (at the
+        middle of its plateau).
         """
         vals = dict(kw)
         vals[self.param_names[0]] = float(t0) - self.t_ref - self.t0_ref
@@ -804,12 +940,42 @@ class TransitTarget:
         if "moon_per" in vals:
             if self.moon_period_ref is None:
                 raise ValueError("moon_per= is for a target with a moon")
-            vals["moon_p_off"] = float(vals.pop("moon_per")) - self.moon_period_ref
+            mper = float(vals.pop("moon_per"))
+            if self.moon_vernier is not None:
+                vals["moon_advance"], vals["moon_orbits"] = \
+                    self.moon_vernier.to_vernier(period, mper)
+            else:
+                vals["moon_p_off"] = mper - self.moon_period_ref
         vals.setdefault("df0", 0.0)
         missing = [n for n in self.param_names if n not in vals]
         if missing:
             raise ValueError(f"missing parameters: {missing}")
         return np.array([float(vals[n]) for n in self.param_names])
+
+    def moon_periods(self, v) -> np.ndarray:
+        """The moon's period [days] of model-space vectors ``v`` (..., d),
+        either coordinates (float64 numpy)."""
+        if self.moon_period_ref is None:
+            raise ValueError("moon_periods is for a target with a moon")
+        v = np.asarray(v, np.float64)
+        col = {n: i for i, n in enumerate(self.param_names)}
+        if self.moon_vernier is None:
+            return self.moon_period_ref + v[..., col["moon_p_off"]]
+        return self.moon_vernier.moon_period(v[..., col["p_off"]],
+                                             v[..., col["moon_advance"]],
+                                             v[..., col["moon_orbits"]])
+
+    @property
+    def moon_period_box(self) -> tuple:
+        """The moon period's prior box (min, max) [days], at the reference
+        planet period in vernier coordinates."""
+        if self.moon_period_ref is None:
+            raise ValueError("moon_period_box is for a target with a moon")
+        if self.moon_vernier is not None:
+            return self.moon_vernier.period_box()
+        lo, hi = self.transform.specs[self.param_names.index("moon_p_off")].lo, \
+            self.transform.specs[self.param_names.index("moon_p_off")].hi
+        return self.moon_period_ref + lo, self.moon_period_ref + hi
 
 
 def make_transit_target(t, y, yerr, t0_guess, period_guess,
@@ -821,7 +987,8 @@ def make_transit_target(t, y, yerr, t0_guess, period_guess,
                         relative: bool = True, n_sub: int = 1,
                         transittype: str = "primary", timing: str = "transit",
                         ecc=None, w=None, rstar=None, moon: bool = False,
-                        moon_period_guess=None, moon_eccentric: bool = False):
+                        moon_period_guess=None, moon_eccentric: bool = False,
+                        moon_period_coords: str = "offset"):
     """Build an anvil fitting problem from REAL photometry.
 
     ``core`` is "metal" (default: fused fp32 kernels, falling back to the
@@ -914,6 +1081,15 @@ def make_transit_target(t, y, yerr, t0_guess, period_guess,
             moon's (moon_secosw, moon_sesinw) too. The node's default box
             leaves out the moon's mirror image (see DEFAULT_BOUNDS). Run
             anvil with ``compile_step=target.compile_step`` (False).
+        moon_period_coords: "offset" (default: ``moon_p_off``) or
+            "vernier": the period as (``moon_advance``, ``moon_orbits``),
+            Hippke & Heller's (2026) vernier coordinates, which turn the
+            period's aliases into neighbouring plateaus
+            (``VernierMoonPeriod``). Give ``bounds={"moon_orbits": (n_lo,
+            n_hi)}``, whole numbers (``vernier_moon_period`` from a period
+            range). The prior stays uniform in the moon's period. FOR
+            GRADIENT-FREE SAMPLERS ONLY (ensemble, SMC, nested sampling):
+            the target is marked ``supports_grad=False``.
     """
     engine, ChunkedGaussianLogLike = import_engine()
     t = np.asarray(t, dtype=np.float64)
@@ -945,8 +1121,15 @@ def make_transit_target(t, y, yerr, t0_guess, period_guess,
     hybrid = limb_dark != "quadratic"
     names = transit_param_names(limb_dark, eccentric, n_spots,
                                 transittype=transittype, timing=timing,
-                                moon=moon, moon_eccentric=moon_eccentric)
+                                moon=moon, moon_eccentric=moon_eccentric,
+                                moon_period_coords=moon_period_coords)
     eclipse = transittype != "primary"
+    vernier = moon_period_coords == "vernier"
+    if vernier and "moon_orbits" not in (bounds or {}):
+        raise ValueError("moon_period_coords='vernier' needs bounds={'moon_orbits': "
+                         "(n_lo, n_hi)}, whole numbers of moon orbits per planet "
+                         "orbit; elome.anvil.vernier_moon_period gives them from "
+                         "a range of moon periods")
     if moon and moon_period_guess is None:
         raise ValueError("a fit with a moon needs moon_period_guess= (days)")
     if not moon and moon_period_guess is not None:
@@ -963,6 +1146,17 @@ def make_transit_target(t, y, yerr, t0_guess, period_guess,
         raise ValueError("exp_time needs a hybrid law or an eclipse here; the "
                          "quadratic transit targets are instantaneous")
     lims = _param_bounds(names, bounds)
+    vern = None
+    if vernier:
+        n_lo, n_hi = lims["moon_orbits"]
+        if not (float(n_lo).is_integer() and float(n_hi).is_integer()
+                and 1 <= n_lo <= n_hi):
+            raise ValueError("bounds['moon_orbits'] must be whole numbers "
+                             f"1 <= n_lo <= n_hi; got {(n_lo, n_hi)}")
+        n_lo, n_hi = int(n_lo), int(n_hi)
+        lims["moon_orbits"] = (float(n_lo), float(n_hi + 1))   # n = floor(.)
+        vern = VernierMoonPeriod(float(period_guess), float(moon_period_guess),
+                                 n_lo, n_hi)
     if timing == "occultation":
         # each datum about the nearer event: a transit's float32 times as
         # well resolved as in a transit-timed model (make_eclipse_flux)
@@ -983,7 +1177,7 @@ def make_transit_target(t, y, yerr, t0_guess, period_guess,
         x64 = np.vstack([x64, moon_turns_ref(x64[1], period_ref,
                                              float(moon_period_guess))[None, :]])
     report = {names[0]: t_ref + t0_ref, "p_off": period_ref, "df0": 1.0}
-    if moon:
+    if moon and not vernier:
         report["moon_p_off"] = float(moon_period_guess)
     transform = engine.Transform([
         engine.ParamSpec(n, lo=lims[n][0], hi=lims[n][1],
@@ -996,7 +1190,9 @@ def make_transit_target(t, y, yerr, t0_guess, period_guess,
             period_ref, float(moon_period_guess), limb_dark, eccentric=eccentric,
             moon_eccentric=moon_eccentric, exp_time=exp_time,
             integration=integration, n_gl=n_gl, n_sub=n_sub,
-            large_occultor=lims["r"][1] > 1.0)
+            large_occultor=lims["r"][1] > 1.0,
+            moon_period_coords=moon_period_coords,
+            moon_orbits=(vern.n_lo, vern.n_hi) if vernier else None)
     elif eclipse:
         model_fn = make_eclipse_flux(
             period_ref, transittype, limb_dark, eccentric=eccentric, ecc=ecc,
@@ -1022,8 +1218,13 @@ def make_transit_target(t, y, yerr, t0_guess, period_guess,
         kf, hf = _fixed_orbit(ecc, w)
         loglike = PenalizedLogLike(
             loglike, lambda v: _fixed_orbit_penalty(v, kf, hf, strength))
+    if vernier:
+        ip, ia, io = (names.index(k) for k in ("p_off", "moon_advance", "moon_orbits"))
+        loglike = PenalizedLogLike(
+            loglike, lambda v: vern.log_weight(v[:, ip], v[:, ia], v[:, io]))
     target = engine.TransformedLogDensity(
-        loglike, transform, model_log_prob_hi=loglike.hi)
+        loglike, transform, model_log_prob_hi=loglike.hi,
+        supports_grad=not vernier)
     return TransitTarget(
         target=target, transform=transform, loglike=loglike,
         model_fn=model_fn, x64=x64, y_fit=y_fit, yerr=yerr, t_ref=t_ref,
@@ -1032,7 +1233,8 @@ def make_transit_target(t, y, yerr, t0_guess, period_guess,
         spot_epoch=spot_epoch if n_spots else None,
         compile_step=not (n_spots or moon), transittype=transittype,
         timing=timing,
-        moon_period_ref=float(moon_period_guess) if moon else None)
+        moon_period_ref=float(moon_period_guess) if moon else None,
+        moon_period_coords=moon_period_coords, moon_vernier=vern)
 
 
 def _param_bounds(names, bounds) -> dict:

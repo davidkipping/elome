@@ -40,3 +40,7 @@ oblate or ringed planet or a spotted star, please also cite:
   696, 1230, [arXiv:0902.0737](https://arxiv.org/abs/0902.0737).
 - A planet and its moon on their orbits: Kipping (2011), *MNRAS* 416,
   689, [arXiv:1105.3499](https://arxiv.org/abs/1105.3499).
+- Vernier coordinates for a moon's period (`moon_period_coords="vernier"`):
+  Hippke & Heller (2026), *Exomoon searches in stellar light curves within
+  seconds using vernier coordinates*,
+  [arXiv:2612.24953](https://arxiv.org/abs/2612.24953).

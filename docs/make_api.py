@@ -33,6 +33,7 @@ SECTIONS = [
      ["elome.anvil.make_quad_transit_flux", "elome.anvil.make_ecc_transit_flux",
       "elome.anvil.make_hybrid_transit_flux", "elome.anvil.make_eclipse_flux",
       "elome.anvil.make_moon_transit_flux",
+      "elome.anvil.VernierMoonPeriod", "elome.anvil.vernier_moon_period",
       "elome.anvil.transit_param_names",
       "elome.anvil.PARAM_NAMES", "elome.anvil.PARAM_NAMES_ECC",
       "elome.anvil.make_transit_target", "elome.anvil.TransitTarget",

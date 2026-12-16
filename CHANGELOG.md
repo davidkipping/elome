@@ -3,6 +3,29 @@
 All notable changes to Elómë. Versioning: semantic-ish (MAJOR.MINOR.PATCH);
 every release is tagged `vX.Y.Z` in git.
 
+## [0.27.0] — 2026-12-16
+
+### Added
+- **The moon's period in vernier coordinates, for gradient-free
+  samplers.** `make_transit_target(..., moon=True,
+  moon_period_coords="vernier")` samples the period as `moon_advance`
+  (the moon's phase advance per planet orbit) and `moon_orbits` (whole
+  moon orbits per planet orbit), the vernier coordinates of Hippke &
+  Heller (2026, arXiv:2612.24953), in place of `moon_p_off`. The
+  period's aliases become neighbouring plateaus instead of narrow,
+  separated modes. The prior stays uniform in the moon's period, and the
+  guessed period sits at `moon_advance = 1/2`, so a period near a whole
+  fraction of the planet's is not split at the box's edge. On a
+  synthetic three-transit fit with 26 aliases and stretch moves only,
+  ensemble chains reached R-hat 1.21 in 40,000 iterations, and 1.05 in
+  10,000 with anvil's flow mode, where `moon_p_off` was still at 2.07
+  after 100,000.
+  The likelihood is piecewise constant in `moon_orbits`, so the target is
+  marked `supports_grad=False`: ChEES-HMC cannot use it. New:
+  `elome.anvil.VernierMoonPeriod`, `elome.anvil.vernier_moon_period`
+  (the `moon_orbits` box from a period range),
+  `TransitTarget.moon_periods` and `TransitTarget.moon_period_box`.
+
 ## [0.26.4] — 2026-12-14
 
 ### Fixed

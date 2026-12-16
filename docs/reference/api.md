@@ -689,7 +689,7 @@ rule splits the eclipse at its own contacts.
 ### `anvil.make_moon_transit_flux`
 
 ```python
-make_moon_transit_flux(period_ref: float, moon_period_ref: float, limb_dark: str = 'quadratic', eccentric: bool = False, moon_eccentric: bool = False, exp_time: float = 0.0, integration: str = 'contact', n_gl: int = 5, n_sub: int = 1, large_occultor: bool = False)
+make_moon_transit_flux(period_ref: float, moon_period_ref: float, limb_dark: str = 'quadratic', eccentric: bool = False, moon_eccentric: bool = False, exp_time: float = 0.0, integration: str = 'contact', n_gl: int = 5, n_sub: int = 1, large_occultor: bool = False, moon_period_coords: str = 'offset', moon_orbits=None)
 ```
 
 ```text
@@ -713,12 +713,70 @@ the kinks of each exposure, ``n_gl`` nodes per piece), "supersample"
 
 ``large_occultor``: whether r may exceed 1, as
 ``make_hybrid_transit_flux``'s.
+
+``moon_period_coords="vernier"`` samples the period as
+(moon_advance, moon_orbits) instead of moon_p_off, with
+``moon_orbits=(n_lo, n_hi)`` its whole-number box: see
+``VernierMoonPeriod``. For gradient-free samplers only.
+```
+
+### `anvil.VernierMoonPeriod`
+
+```python
+VernierMoonPeriod(period_ref: float, moon_period_ref: float, n_lo: int, n_hi: int)
+```
+
+```text
+The moon's period in vernier coordinates (Hippke & Heller 2026,
+arXiv:2612.24953): for gradient-free samplers only.
+
+The light curve fixes the moon's phase only near each transit, so its
+period aliases: periods that bring the moon back to nearly the same
+phases at the observed transits fit nearly as well, a comb of narrow
+modes about P_m^2 / P apart. Writing the number of moon orbits per
+planet orbit as
+
+    nu = P / P_m = n + r + c,
+
+with n = floor(``moon_orbits``) a whole number and r = ``moon_advance``
+in [0, 1) the moon's phase advance per planet orbit (in turns), the
+moon's phase at transit E is ``moon_phase`` + E r (mod 1) whatever n:
+the aliases become neighbouring plateaus in n, which a sampler crosses
+freely. ``moon_phase`` is already the phase at the reference transit.
+
+The constant c = frac(P_ref / P_m,ref) - 1/2 puts the guessed period at
+r = 1/2, so the seam of r (0 and 1 meet) lies opposite the guess. A
+period whose phase advance is near 0 is then not cut in two.
+
+The prior stays uniform in P_m: ``log_weight`` = log |dP_m / dr| =
+log P - 2 log nu is added to the likelihood, and the period's box is
+P / (n_hi + 1 + c) to P / (n_lo + c). The floor makes the likelihood
+piecewise constant in ``moon_orbits``: its gradient is zero and its
+plateaus step, so a gradient-based sampler (HMC, ChEES) cannot use
+these coordinates. ``make_transit_target`` marks the target
+``supports_grad=False``.
+```
+
+### `anvil.vernier_moon_period`
+
+```python
+vernier_moon_period(period_guess, moon_period_guess, moon_per_min, moon_per_max) -> tuple
+```
+
+```text
+The ``moon_orbits`` bounds (n_lo, n_hi) whose box covers moon
+periods from ``moon_per_min`` to ``moon_per_max`` (days), for
+``make_transit_target(..., moon_period_coords="vernier",
+bounds={"moon_orbits": (n_lo, n_hi)})``. The box is whole plateaus,
+so it reaches a little beyond the range asked for (at most one alias
+spacing, about P_m^2 / P, at each end); ``TransitTarget.moon_period_box``
+gives it exactly.
 ```
 
 ### `anvil.transit_param_names`
 
 ```python
-transit_param_names(limb_dark: str = 'quadratic', eccentric: bool = False, n_spots: int = 0, transittype: str = 'primary', timing: str = 'transit', moon: bool = False, moon_eccentric: bool = False) -> list
+transit_param_names(limb_dark: str = 'quadratic', eccentric: bool = False, n_spots: int = 0, transittype: str = 'primary', timing: str = 'transit', moon: bool = False, moon_eccentric: bool = False, moon_period_coords: str = 'offset') -> list
 ```
 
 ```text
@@ -752,7 +810,9 @@ its period's offset from ``moon_period_ref`` [days], its mass over the
 planet's, cos of its orbit's sky inclination (isotropic with the node
 uniform), the node and its phase at t0 in degrees (``TransitParams``'
 moon fields), and with ``moon_eccentric`` its (sqrt(e) cos w, sqrt(e)
-sin w).
+sin w). With ``moon_period_coords="vernier"`` the period's offset
+``moon_p_off`` is replaced, in its place, by ``moon_advance`` and
+``moon_orbits`` (``VernierMoonPeriod``).
 ```
 
 ### `anvil.PARAM_NAMES`
@@ -774,7 +834,7 @@ The eccentric quadratic models' parameter order (`make_ecc_transit_flux`): `seco
 ### `anvil.make_transit_target`
 
 ```python
-make_transit_target(t, y, yerr, t0_guess, period_guess, eccentric: bool = False, bounds=None, policy=None, core: str = 'metal', strength: float = 1000000.0, limb_dark: str = 'quadratic', n_spots: int = 0, exp_time: float = 0.0, integration: str = 'contact', n_gl: int = 5, spot_epoch=None, relative: bool = True, n_sub: int = 1, transittype: str = 'primary', timing: str = 'transit', ecc=None, w=None, rstar=None, moon: bool = False, moon_period_guess=None, moon_eccentric: bool = False)
+make_transit_target(t, y, yerr, t0_guess, period_guess, eccentric: bool = False, bounds=None, policy=None, core: str = 'metal', strength: float = 1000000.0, limb_dark: str = 'quadratic', n_spots: int = 0, exp_time: float = 0.0, integration: str = 'contact', n_gl: int = 5, spot_epoch=None, relative: bool = True, n_sub: int = 1, transittype: str = 'primary', timing: str = 'transit', ecc=None, w=None, rstar=None, moon: bool = False, moon_period_guess=None, moon_eccentric: bool = False, moon_period_coords: str = 'offset')
 ```
 
 ```text
@@ -870,12 +930,21 @@ Args:
         moon's (moon_secosw, moon_sesinw) too. The node's default box
         leaves out the moon's mirror image (see DEFAULT_BOUNDS). Run
         anvil with ``compile_step=target.compile_step`` (False).
+    moon_period_coords: "offset" (default: ``moon_p_off``) or
+        "vernier": the period as (``moon_advance``, ``moon_orbits``),
+        Hippke & Heller's (2026) vernier coordinates, which turn the
+        period's aliases into neighbouring plateaus
+        (``VernierMoonPeriod``). Give ``bounds={"moon_orbits": (n_lo,
+        n_hi)}``, whole numbers (``vernier_moon_period`` from a period
+        range). The prior stays uniform in the moon's period. FOR
+        GRADIENT-FREE SAMPLERS ONLY (ensemble, SMC, nested sampling):
+        the target is marked ``supports_grad=False``.
 ```
 
 ### `anvil.TransitTarget`
 
 ```python
-TransitTarget(target: object, transform: object, loglike: object, model_fn: object, x64: np.ndarray, y_fit: np.ndarray, yerr: np.ndarray, t_ref: float, t0_ref: float, period_ref: float, param_names: list, eccentric: bool, limb_dark: str = 'quadratic', n_spots: int = 0, spot_epoch: float | None = None, compile_step: bool = True, transittype: str = 'primary', timing: str = 'transit', moon_period_ref: float | None = None) -> None
+TransitTarget(target: object, transform: object, loglike: object, model_fn: object, x64: np.ndarray, y_fit: np.ndarray, yerr: np.ndarray, t_ref: float, t0_ref: float, period_ref: float, param_names: list, eccentric: bool, limb_dark: str = 'quadratic', n_spots: int = 0, spot_epoch: float | None = None, compile_step: bool = True, transittype: str = 'primary', timing: str = 'transit', moon_period_ref: float | None = None, moon_period_coords: str = 'offset', moon_vernier: object = None) -> None
 ```
 
 ```text
@@ -994,7 +1063,7 @@ unrelated package of the same name) re-raises that error.
 ### `anvil.DEFAULT_BOUNDS`
 
 ```python
-DEFAULT_BOUNDS = {'t0_off': (-0.5, 0.5), 'p_off': (-0.05, 0.05), 'r': (0.005, 0.5), 'b': (0.0, 1.2), 'a': (1.5, 200.0), 'q1': (0.0, 1.0), 'q2': (0.0, 1.0), 'df0': (-0.01, 0.01), 'secosw': (-0.95, 0.95), 'sesinw': (-0.95, 0.95), 'q3': (0.0, 1.0), 'q4': (0.0, 1.0), 'q5': (0.0, 1.0), 'lon': (-180.0, 180.0), 'sinlat': (-1.0, 1.0), 'rad': (1.0, 30.0), 'contrast': (0.0, 1.0), 'cos_istar': (0.0, 1.0), 'lam': (-180.0, 180.0), 'tocc_off': (-0.5, 0.5), 'fp': (0.0, 0.01), 'moon_r': (0.0, 1.0), 'moon_a': (2.0, 100.0), 'moon_q': (0.0, 0.2), 'cos_moon_inc': (-1.0, 1.0), 'moon_node': (-90.0, 90.0), 'moon_phase': (-180.0, 180.0), 'moon_secosw': (-0.95, 0.95), 'moon_sesinw': (-0.95, 0.95)}
+DEFAULT_BOUNDS = {'t0_off': (-0.5, 0.5), 'p_off': (-0.05, 0.05), 'r': (0.005, 0.5), 'b': (0.0, 1.2), 'a': (1.5, 200.0), 'q1': (0.0, 1.0), 'q2': (0.0, 1.0), 'df0': (-0.01, 0.01), 'secosw': (-0.95, 0.95), 'sesinw': (-0.95, 0.95), 'q3': (0.0, 1.0), 'q4': (0.0, 1.0), 'q5': (0.0, 1.0), 'lon': (-180.0, 180.0), 'sinlat': (-1.0, 1.0), 'rad': (1.0, 30.0), 'contrast': (0.0, 1.0), 'cos_istar': (0.0, 1.0), 'lam': (-180.0, 180.0), 'tocc_off': (-0.5, 0.5), 'fp': (0.0, 0.01), 'moon_r': (0.0, 1.0), 'moon_a': (2.0, 100.0), 'moon_q': (0.0, 0.2), 'cos_moon_inc': (-1.0, 1.0), 'moon_node': (-90.0, 90.0), 'moon_phase': (-180.0, 180.0), 'moon_secosw': (-0.95, 0.95), 'moon_sesinw': (-0.95, 0.95), 'moon_advance': (0.0, 1.0)}
 ```
 
 The parameter boxes `make_transit_target` uses unless `bounds=` overrides them.

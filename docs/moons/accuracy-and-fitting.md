@@ -99,8 +99,9 @@ never load or run any of the moon code.
   uniform.
 - **Expect the period to alias.** The light curve samples the moon's
   phase only around each transit, so periods that bring the moon back to
-  nearly the same phases at the observed transits fit nearly as well.
-  Bound the period, or start chains across its range.
+  nearly the same phases at the observed transits fit nearly as well: a
+  comb of narrow modes about $P_m^2/P$ apart. Bound the period, or, with
+  a gradient-free sampler, sample it in vernier coordinates (below).
 - **The mass and the radius are separate signals.** `moon_q` moves the
   planet about the barycentre, which shifts its transits in time and
   duration; `moon_r` adds the moon's own dip. A moon of zero mass makes
@@ -129,4 +130,86 @@ never load or run any of the moon code.
   `elome.anvil.DEFAULT_BOUNDS`. Its node box is $(-90°, 90°)$, and
   `moon_p_off` has no default, so pass `bounds={"moon_p_off": (lo,
   hi)}`. `tt.model_params(t0, period, moon_per=...)` converts a period
-  to its offset. Run the sampler with `compile_step=tt.compile_step`.
+  to its offset, and `tt.moon_periods(draws)` gives the periods of
+  model-space draws. Run the sampler with `compile_step=tt.compile_step`.
+
+## The period in vernier coordinates
+
+```{warning}
+For **gradient-free samplers only**: anvil's ensemble sampler, its SMC
+and flow mode, or a nested sampler. The target is marked
+`supports_grad=False`, and anvil's ChEES-HMC refuses it.
+```
+
+`make_transit_target(..., moon_period_coords="vernier")` samples the
+moon's period in the **vernier coordinates** of Hippke & Heller (2026,
+[arXiv:2612.24953](https://arxiv.org/abs/2612.24953)). The number of moon
+orbits per planet orbit is split into a whole number and a fraction:
+
+$$
+\frac{P}{P_m} = n + r + c,
+$$
+
+where $n$ is `moon_orbits` rounded down and $r$ = `moon_advance`, in
+$[0, 1)$, is how far the moon's phase advances, in turns, from one transit
+to the next. At transit $E$ the moon's phase is `moon_phase` $+ E r$
+(mod 1), whatever $n$ is. The aliases differ only in $n$, so they become
+neighbouring plateaus of nearly equal likelihood, which a sampler crosses
+freely, instead of narrow modes separated by deep valleys. `moon_phase` is
+already the phase at the reference transit, the one nearest the data's
+middle, so only `moon_p_off` changes: it is replaced, in its place in the
+vector, by `moon_advance` and `moon_orbits`.
+
+- **The constant $c$** $= \mathrm{frac}(P_\mathrm{ref}/P_{m,\mathrm{ref}}) -
+  1/2$ puts the guessed period (`moon_period_guess`) at $r = 1/2$. The two
+  ends of $r$'s box, which are the same phase advance, then lie opposite
+  the guess. Without the shift, a moon whose period is close to a whole
+  fraction of the planet's would sit on that seam, split between $r
+  \approx 0$ and $r \approx 1$, and the sampler stalls there.
+- **The prior stays uniform in the moon's period.** The target adds
+  $\log |\partial P_m / \partial r| = \log P - 2 \log (P/P_m)$ to the
+  likelihood, so the posterior is the one `moon_p_off` would give over the
+  same box.
+- **The box is whole plateaus:** $P_m$ from $P / (n_\mathrm{hi} + 1 + c)$
+  to $P / (n_\mathrm{lo} + c)$, which `tt.moon_period_box` gives. Pass
+  `bounds={"moon_orbits": (n_lo, n_hi)}`, whole numbers;
+  `elome.anvil.vernier_moon_period` gives them from a range of periods.
+  The box reaches at most one alias spacing beyond that range at each
+  end.
+- **Why gradient-free.** Rounding $n$ down makes the likelihood piecewise
+  constant in `moon_orbits`, with a step between plateaus. A gradient sees
+  neither the plateaus nor the steps. Measured on the case below, ChEES
+  chains do cross plateaus but never converge (R-hat 2 to 3.4): the steps
+  shrink its step size until it cannot cross the broad directions within
+  each alias. In a single alias the same sampler mixes well.
+
+```python
+from elome.anvil import make_transit_target, vernier_moon_period
+
+n_box = vernier_moon_period(period_guess, moon_period_guess, 0.6, 1.2)  # days
+tt = make_transit_target(t, y, yerr, t0_guess, period_guess, moon=True,
+                         moon_period_guess=moon_period_guess,
+                         moon_period_coords="vernier",
+                         bounds={"moon_orbits": n_box})
+# ... sample tt.target with anvil's ensemble sampler, then:
+moon_per = tt.moon_periods(tt.transform.model_np(chain))
+```
+
+Measured on a synthetic planet ($P$ = 30 d) with a 0.9-day moon, three
+transits at 10-minute cadence and moon periods from 0.59 to 1.21 days:
+26 aliases. 512 walkers started spread across every alias, with stretch
+moves only, on one machine:
+
+| period sampled as | iterations | time | worst R-hat | R-hat of $P_m$ | alias switches per walker |
+|---|---|---|---|---|---|
+| `moon_p_off` | 100,000 | 623 s | 2.07 | 2.07 | 49 |
+| vernier | 40,000 | 254 s | 1.21 | 1.08 | 2,040 |
+| vernier, anvil flow mode | 10,000 | 85 s, after 386 s of training | 1.05 | 1.05 | 933 |
+
+Both vernier runs put the same weight on each alias as an independent SMC
+run (total variation 0.02 and 0.014). The comb that `moon_p_off` presents
+also defeats anvil's flow mode, whose importance efficiency on it is below
+0.001; on vernier coordinates the flow fits the posterior (importance
+efficiency 0.36), and sampling in its coordinates is the fastest route
+here.
+
