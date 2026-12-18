@@ -40,7 +40,15 @@ SECTIONS = [
       "elome.anvil.make_target", "elome.anvil.QuadTransitTarget",
       "elome.anvil.make_ecc_target", "elome.anvil.EccTransitTarget",
       "elome.anvil.ecc_constraint_penalty", "elome.anvil.PenalizedLogLike",
+      "elome.anvil.FathomLogLike",
       "elome.anvil.import_engine", "elome.anvil.DEFAULT_BOUNDS"]),
+    ("Fathom coordinates",
+     "A transit's depth, chord and duration as sampling coordinates, and "
+     "the Jacobian that keeps a prior on the physical parameters exact. "
+     "See {doc}`../spherical/fitting`.",
+     ["elome.fathom_to_physical", "elome.physical_to_fathom",
+      "elome.fathom.log_rho_from_a", "elome.fathom.a_from_log_rho",
+      "elome.fathom.FATHOM_NAMES"]),
     ("Limb darkening",
      "Laws, priors and the hybrid-law basis. See "
      "{doc}`../spherical/limb-darkening` and {doc}`hybrid-laws`.",

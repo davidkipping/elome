@@ -776,7 +776,7 @@ gives it exactly.
 ### `anvil.transit_param_names`
 
 ```python
-transit_param_names(limb_dark: str = 'quadratic', eccentric: bool = False, n_spots: int = 0, transittype: str = 'primary', timing: str = 'transit', moon: bool = False, moon_eccentric: bool = False, moon_period_coords: str = 'offset') -> list
+transit_param_names(limb_dark: str = 'quadratic', eccentric: bool = False, n_spots: int = 0, transittype: str = 'primary', timing: str = 'transit', moon: bool = False, moon_eccentric: bool = False, moon_period_coords: str = 'offset', coords: str = 'native') -> list
 ```
 
 ```text
@@ -813,6 +813,11 @@ moon fields), and with ``moon_eccentric`` its (sqrt(e) cos w, sqrt(e)
 sin w). With ``moon_period_coords="vernier"`` the period's offset
 ``moon_p_off`` is replaced, in its place, by ``moon_advance`` and
 ``moon_orbits`` (``VernierMoonPeriod``).
+
+With ``coords="fathom"`` (a circular primary transit of an unspotted
+star, without a moon) r, b and a are replaced, in their places, by the
+fathom coordinates ``log_depth``, ``zeta`` and ``log_t14``
+(``elome.fathom``).
 ```
 
 ### `anvil.PARAM_NAMES`
@@ -834,7 +839,7 @@ The eccentric quadratic models' parameter order (`make_ecc_transit_flux`): `seco
 ### `anvil.make_transit_target`
 
 ```python
-make_transit_target(t, y, yerr, t0_guess, period_guess, eccentric: bool = False, bounds=None, policy=None, core: str = 'metal', strength: float = 1000000.0, limb_dark: str = 'quadratic', n_spots: int = 0, exp_time: float = 0.0, integration: str = 'contact', n_gl: int = 5, spot_epoch=None, relative: bool = True, n_sub: int = 1, transittype: str = 'primary', timing: str = 'transit', ecc=None, w=None, rstar=None, moon: bool = False, moon_period_guess=None, moon_eccentric: bool = False, moon_period_coords: str = 'offset')
+make_transit_target(t, y, yerr, t0_guess, period_guess, eccentric: bool = False, bounds=None, policy=None, core: str = 'metal', strength: float = 1000000.0, limb_dark: str = 'quadratic', n_spots: int = 0, exp_time: float = 0.0, integration: str = 'contact', n_gl: int = 5, spot_epoch=None, relative: bool = True, n_sub: int = 1, transittype: str = 'primary', timing: str = 'transit', ecc=None, w=None, rstar=None, moon: bool = False, moon_period_guess=None, moon_eccentric: bool = False, moon_period_coords: str = 'offset', coords: str = 'native', priors=None)
 ```
 
 ```text
@@ -940,12 +945,29 @@ Args:
         stays uniform in the moon's period. FOR
         GRADIENT-FREE SAMPLERS ONLY (ensemble, SMC, nested sampling):
         the target is marked ``supports_grad=False``.
+    coords: "native" (default: r, b, a) or "fathom": the transit's
+        depth, chord and duration, ``log_depth``, ``zeta`` and
+        ``log_t14``, in place of r, b and a (``elome.fathom``), for a
+        circular primary transit of an unspotted star without a moon.
+        The prior stays exact: the target adds log |det d(r, b, ln
+        rho*) / d(log_depth, zeta, log_t14)| and imposes the boxes on r,
+        b and ln rho* at the mapped values, so it is uniform in r, b and
+        ln rho* (the native target is uniform in a instead). Bound ln
+        rho* with ``bounds={"log_rho": (lo, hi)}`` (rho* in kg m^-3);
+        the default is the a box at ``period_guess``. The coordinates
+        have no box of their own, and r's must stay below 1. Built for
+        ensemble samplers; with HMC, sample the native parameters.
+    priors: anvil ``Prior`` objects by parameter, in model units, on
+        each parameter's box: e.g. ``{"a": anvil.LogUniform()}``. In
+        fathom coordinates ``r``, ``b`` and ``log_rho`` take one, e.g.
+        ``{"log_rho": anvil.Gaussian(7.25, 0.3)}``, evaluated at the
+        mapped values; the fathom coordinates themselves take none.
 ```
 
 ### `anvil.TransitTarget`
 
 ```python
-TransitTarget(target: object, transform: object, loglike: object, model_fn: object, x64: np.ndarray, y_fit: np.ndarray, yerr: np.ndarray, t_ref: float, t0_ref: float, period_ref: float, param_names: list, eccentric: bool, limb_dark: str = 'quadratic', n_spots: int = 0, spot_epoch: float | None = None, compile_step: bool = True, transittype: str = 'primary', timing: str = 'transit', moon_period_ref: float | None = None, moon_period_coords: str = 'offset', moon_vernier: object = None) -> None
+TransitTarget(target: object, transform: object, loglike: object, model_fn: object, x64: np.ndarray, y_fit: np.ndarray, yerr: np.ndarray, t_ref: float, t0_ref: float, period_ref: float, param_names: list, eccentric: bool, limb_dark: str = 'quadratic', n_spots: int = 0, spot_epoch: float | None = None, compile_step: bool = True, transittype: str = 'primary', timing: str = 'transit', moon_period_ref: float | None = None, moon_period_coords: str = 'offset', moon_vernier: object = None, coords: str = 'native', log_rho_box: tuple | None = None) -> None
 ```
 
 ```text
@@ -1046,6 +1068,23 @@ couple parameters have nowhere else to live; without this the chain
 samples an improper posterior with no error message.
 ```
 
+### `anvil.FathomLogLike`
+
+```python
+FathomLogLike(base, names, period_ref, limb_dark, boxes, priors=None)
+```
+
+```text
+A likelihood over the native vector (r, b, a), sampled in fathom
+coordinates (``elome.fathom``).
+
+Maps (log_depth, zeta, log_t14) to (r, b, a) and returns the base
+likelihood there plus log |det d(r, b, ln rho*) / d(log_depth, zeta,
+log_t14)|, plus any priors on r, b and ln rho*; -inf outside their
+boxes or where a point has no geometry. With the boxes alone the prior
+is uniform in r, b and ln rho*.
+```
+
 ### `anvil.import_engine`
 
 ```python
@@ -1068,6 +1107,82 @@ DEFAULT_BOUNDS = {'t0_off': (-0.5, 0.5), 'p_off': (-0.05, 0.05), 'r': (0.005, 0.
 ```
 
 The parameter boxes `make_transit_target` uses unless `bounds=` overrides them.
+
+## Fathom coordinates
+
+A transit's depth, chord and duration as sampling coordinates, and the Jacobian that keeps a prior on the physical parameters exact. See {doc}`../spherical/fitting`.
+
+### `fathom_to_physical`
+
+```python
+fathom_to_physical(log_depth, zeta, log_t14, period, q, limb_dark: str = 'quadratic')
+```
+
+```text
+Fathom coordinates -> (r, b, a, log_rho, log_jac).
+
+Args:
+    log_depth, zeta, log_t14: the coordinates (``elome.fathom``); T14
+        in days.
+    period: days.
+    q: the law's q, in its last axis: Kipping's (q1, q2) for
+        "quadratic", or a hybrid law's q (``elome.ld``), as
+        ``make_transit_target`` samples them.
+    limb_dark: "quadratic" or a hybrid law (a name or ``HybridLaw``).
+
+Returns r = Rp/R*, b, a = a/R*, log_rho = ln rho* [kg m^-3] and log_jac
+= log |det d(r, b, ln rho*) / d(log_depth, zeta, log_t14)|, broadcast
+together. Where a point has no geometry (T14 >= P/2, or a depth too
+large for any r < 1 at that chord), log_jac is -inf and the other
+outputs are finite placeholders.
+
+With any ``mx.array`` input the map is MLX (differentiable, in the
+inputs' dtype: float32 on the GPU, float64 on the CPU stream);
+otherwise it is numpy float64.
+```
+
+### `physical_to_fathom`
+
+```python
+physical_to_fathom(r, b, period, q, a=None, log_rho=None, limb_dark: str = 'quadratic')
+```
+
+```text
+(r, b, a or ln rho*, period, q) -> (log_depth, zeta, log_t14),
+numpy float64: the inverse of ``fathom_to_physical``, for starting
+points and for reading a point's coordinates.
+
+Give the orbit's size as ``a`` (a/R*) or ``log_rho`` (ln rho*,
+kg m^-3), not both. Needs 0 < b < 1 + r, 0 < r < 1 and a > 1 + r (a
+transit): b = 0 itself lies at zeta = -inf, so start a little away
+from it.
+```
+
+### `fathom.log_rho_from_a`
+
+```python
+log_rho_from_a(a, period)
+```
+
+```text
+ln rho* [kg m^-3] of a circular orbit: a = a / R*, period in days.
+```
+
+### `fathom.a_from_log_rho`
+
+```python
+a_from_log_rho(log_rho, period)
+```
+
+```text
+a / R* from ln rho* [kg m^-3] and the period in days.
+```
+
+### `fathom.FATHOM_NAMES`
+
+```python
+FATHOM_NAMES = ('log_depth', 'zeta', 'log_t14')
+```
 
 ## Limb darkening
 

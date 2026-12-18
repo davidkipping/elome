@@ -190,6 +190,9 @@ a spherical planet, and a moon orbits one.
   operations around them.
 - **`anvil` fitting target** (`make_transit_target`): the quadratic or a
   hybrid law; finite exposures with a hybrid law, an eclipse or a moon.
+  For ensemble samplers, a circular spherical transit can be sampled in
+  fathom coordinates (depth, chord and duration; see
+  {doc}`spherical/fitting`).
 
 New to Elómë? Start with {doc}`getting-started/installation` and the
 {doc}`getting-started/quickstart`.

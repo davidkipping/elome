@@ -3,6 +3,28 @@
 All notable changes to Elómë. Versioning: semantic-ish (MAJOR.MINOR.PATCH);
 every release is tagged `vX.Y.Z` in git.
 
+## [0.28.0] — 2026-12-17
+
+### Added
+- **Fathom coordinates, for ensemble samplers.**
+  `make_transit_target(..., coords="fathom")` samples a transit's
+  depth, chord and duration, `log_depth`, `zeta` and `log_t14`, in the
+  places of `r`, `b` and `a`, for a circular primary transit of an
+  unspotted star (any limb-darkening law). The target adds the log-Jacobian
+  to the physical parameters and imposes the boxes on r, b and ln rho*
+  (`bounds={"log_rho": ...}`, kg m^-3), so the prior stays exact: uniform
+  in r, b and ln rho* by default. `elome.fathom_to_physical` and
+  `elome.physical_to_fathom` expose the map and its Jacobian for any
+  likelihood, in MLX (differentiable, either precision) or numpy;
+  `tt.physical(v)` gives draws' physical values in either coordinates. On
+  a fiducial TESS-like fit the geometry's effective samples rose 1.4 to
+  2.5 times over the native coordinates; the native parameters remain the
+  recommendation for HMC (`benchmarks/bench_fathom.py`; see the spherical
+  fitting page).
+- **`priors=` in `make_transit_target`**: anvil `Prior` objects by
+  parameter, e.g. `{"a": anvil.LogUniform()}`; in fathom coordinates also
+  on `r`, `b` and `log_rho`.
+
 ## [0.27.2] — 2026-12-16
 
 ### Changed

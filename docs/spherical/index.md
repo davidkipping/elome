@@ -12,6 +12,7 @@ limb-darkened star. Everything Elómë offers is available for it:
 | sizes | any `rp`, including companions larger than their star |
 | precision | float64 (exact, CPU) and float32 (GPU kernels) |
 | gradients | analytic, in every parameter |
+| sampling coordinates | native $(r, b, a)$, or fathom coordinates (depth, chord, duration) for ensemble samplers |
 
 ## Reading order
 

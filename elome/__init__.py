@@ -91,6 +91,8 @@ __all__ = [
     "flux_dev_moon",
     "flux_dev_moon_quad",
     "shape_cols_moon",
+    "fathom_to_physical",
+    "physical_to_fathom",
     "HYBRID4",
     "HYBRID5",
     "HYBRID_LAWS",
@@ -111,11 +113,12 @@ __all__ = [
     "sn_dev_with_aux",
 ]
 
-__version__ = "0.27.2"
+__version__ = "0.28.0"
 
 # Ringed planets, spotted stars and moons, exported lazily: their modules
 # are imported only when one of these is first used (or a ring, spot or
-# moon parameter is set), so a model without them never loads them.
+# moon parameter is set), so a model without them never loads them. The
+# fathom coordinates' map likewise.
 _LAZY = {"flux_dev_ring": ("rings", "flux_dev_ring"),
          "shape_cols_ring": ("rings", "shape_cols_ring"),
          "ring_kinks": ("rings_tau", "ring_kinks"),
@@ -124,7 +127,9 @@ _LAZY = {"flux_dev_ring": ("rings", "flux_dev_ring"),
          "spot_vector": ("spots", "spot_vector"),
          "flux_dev_moon": ("moons", "flux_dev_moon"),
          "flux_dev_moon_quad": ("moons", "flux_dev_moon_quad"),
-         "shape_cols_moon": ("moons", "shape_cols_moon")}
+         "shape_cols_moon": ("moons", "shape_cols_moon"),
+         "fathom_to_physical": ("fathom", "fathom_to_physical"),
+         "physical_to_fathom": ("fathom", "physical_to_fathom")}
 
 
 def __getattr__(name):

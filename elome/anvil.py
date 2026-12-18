@@ -159,6 +159,8 @@ _SPOT_FIELDS = ("lon", "sinlat", "rad", "contrast")
 _MOON_NAMES = ("moon_r", "moon_a", "moon_p_off", "moon_q", "cos_moon_inc",
                "moon_node", "moon_phase")
 _MOON_PERIOD_COORDS = ("offset", "vernier")
+_COORDS = ("native", "fathom")
+_FATHOM = ("log_depth", "zeta", "log_t14")
 _DEG = math.pi / 180.0
 
 
@@ -166,7 +168,8 @@ def transit_param_names(limb_dark: str = "quadratic", eccentric: bool = False,
                         n_spots: int = 0, transittype: str = "primary",
                         timing: str = "transit", moon: bool = False,
                         moon_eccentric: bool = False,
-                        moon_period_coords: str = "offset") -> list:
+                        moon_period_coords: str = "offset",
+                        coords: str = "native") -> list:
     """The model-space parameter vector's names, in order, for
     ``make_transit_target``'s options:
 
@@ -199,7 +202,20 @@ def transit_param_names(limb_dark: str = "quadratic", eccentric: bool = False,
     moon fields), and with ``moon_eccentric`` its (sqrt(e) cos w, sqrt(e)
     sin w). With ``moon_period_coords="vernier"`` the period's offset
     ``moon_p_off`` is replaced, in its place, by ``moon_advance`` and
-    ``moon_orbits`` (``VernierMoonPeriod``)."""
+    ``moon_orbits`` (``VernierMoonPeriod``).
+
+    With ``coords="fathom"`` (a circular primary transit of an unspotted
+    star, without a moon) r, b and a are replaced, in their places, by the
+    fathom coordinates ``log_depth``, ``zeta`` and ``log_t14``
+    (``elome.fathom``)."""
+    if coords not in _COORDS:
+        raise ValueError(f"coords must be one of {_COORDS}; got {coords!r}")
+    if coords == "fathom" and (eccentric or int(n_spots) or moon
+                               or transittype != "primary"):
+        raise ValueError("coords='fathom' is for a circular primary transit "
+                         "of an unspotted star without a moon: "
+                         "eccentric=False, n_spots=0, moon=False, "
+                         "transittype='primary'")
     if transittype not in ("primary", "secondary", "both"):
         raise ValueError("transittype must be 'primary', 'secondary' or "
                          f"'both'; got {transittype!r}")
@@ -240,8 +256,9 @@ def transit_param_names(limb_dark: str = "quadratic", eccentric: bool = False,
     if n_spots and limb_dark == "quadratic":
         raise ValueError("a spotted star needs a hybrid law (limb_dark="
                          "'hybrid2' | 'hybrid4' | 'hybrid5')")
-    names = ["tocc_off" if timing == "occultation" else "t0_off",
-             "p_off", "r", "b", "a"]
+    names = ["tocc_off" if timing == "occultation" else "t0_off", "p_off"]
+    names += (["log_depth", "zeta", "log_t14"] if coords == "fathom"
+              else ["r", "b", "a"])
     if transittype != "secondary":
         names += [f"q{j}" for j in range(1, n_q + 1)]
     if eccentric:
@@ -923,6 +940,15 @@ class TransitTarget:
     moon_period_coords: str = "offset"
     #: with vernier coordinates, the map (a ``VernierMoonPeriod``)
     moon_vernier: object = None
+    #: the sampled coordinates: "native" (r, b, a) or "fathom" (log_depth,
+    #: zeta, log_t14; ``elome.fathom``)
+    coords: str = "native"
+    #: with fathom coordinates, the box of ln rho* [kg m^-3]
+    log_rho_box: tuple | None = None
+
+    def _q_names(self) -> list:
+        return [n for n in self.param_names
+                if n[:1] == "q" and n[1:].isdigit()]
 
     def model_params(self, t0, period, **kw):
         """Physical values -> the model-space vector the sampler uses.
@@ -932,9 +958,30 @@ class TransitTarget:
         event's mid-time: mid-occultation for ``timing="occultation"``.
         With a moon, ``moon_per=`` (days) gives ``moon_p_off``, or in
         vernier coordinates ``moon_advance`` and ``moon_orbits`` (at the
-        middle of its plateau).
+        middle of its plateau). In fathom coordinates give r, b and a (or
+        ``log_rho``, ln rho* in kg m^-3) as usual, with 0 < b < 1 + r;
+        they are converted to ``log_depth``, ``zeta`` and ``log_t14``.
         """
         vals = dict(kw)
+        if self.coords == "fathom" and not any(
+                k in vals for k in ("log_depth", "zeta", "log_t14")):
+            from .fathom import physical_to_fathom
+            missing = [k for k in ("r", "b") + tuple(self._q_names())
+                       if k not in vals]
+            if missing or ("a" in vals) == ("log_rho" in vals):
+                raise ValueError("fathom coordinates from physical values need "
+                                 f"r, b, {', '.join(self._q_names())} and one "
+                                 "of a or log_rho"
+                                 + (f"; missing {missing}" if missing else ""))
+            q = np.array([float(vals.pop(k)) for k in self._q_names()])
+            size = {"a": vals.pop("a")} if "a" in vals else {
+                "log_rho": vals.pop("log_rho")}
+            vals["log_depth"], vals["zeta"], vals["log_t14"] = (
+                float(x) for x in physical_to_fathom(
+                    float(vals.pop("r")), float(vals.pop("b")), float(period),
+                    q, limb_dark=self.limb_dark, **size))
+            for k in self._q_names():
+                vals[k] = float(q[self._q_names().index(k)])
         vals[self.param_names[0]] = float(t0) - self.t_ref - self.t0_ref
         vals["p_off"] = float(period) - self.period_ref
         if "moon_per" in vals:
@@ -951,6 +998,31 @@ class TransitTarget:
         if missing:
             raise ValueError(f"missing parameters: {missing}")
         return np.array([float(vals[n]) for n in self.param_names])
+
+    def physical(self, v) -> dict:
+        """Model-space vectors ``v`` (..., d) -> a dict of float64 arrays:
+        every parameter by name, plus the sampled event's time in the input
+        system (``t0``, or ``tocc`` with ``timing="occultation"``), the
+        ``period``, and r, b, a and ``log_rho`` (ln rho* in kg m^-3, from
+        Kepler's third law with the planet's mass neglected). In fathom
+        coordinates r, b and a come from the map (``elome.fathom``);
+        draws pass through ``tt.transform.model_np`` first."""
+        from .fathom import fathom_to_physical, log_rho_from_a
+        v = np.asarray(v, np.float64)
+        col = {n: v[..., i] for i, n in enumerate(self.param_names)}
+        out = dict(col)
+        first = self.param_names[0]
+        out["tocc" if first == "tocc_off" else "t0"] = \
+            self.t_ref + self.t0_ref + col[first]
+        out["period"] = self.period_ref + col["p_off"]
+        if self.coords == "fathom":
+            q = np.stack([col[k] for k in self._q_names()], axis=-1)
+            out["r"], out["b"], out["a"], out["log_rho"], _ = fathom_to_physical(
+                col["log_depth"], col["zeta"], col["log_t14"], out["period"],
+                q, limb_dark=self.limb_dark)
+        else:
+            out["log_rho"] = log_rho_from_a(col["a"], out["period"])
+        return out
 
     def moon_periods(self, v) -> np.ndarray:
         """The moon's period [days] of model-space vectors ``v`` (..., d),
@@ -988,7 +1060,8 @@ def make_transit_target(t, y, yerr, t0_guess, period_guess,
                         transittype: str = "primary", timing: str = "transit",
                         ecc=None, w=None, rstar=None, moon: bool = False,
                         moon_period_guess=None, moon_eccentric: bool = False,
-                        moon_period_coords: str = "offset"):
+                        moon_period_coords: str = "offset",
+                        coords: str = "native", priors=None):
     """Build an anvil fitting problem from REAL photometry.
 
     ``core`` is "metal" (default: fused fp32 kernels, falling back to the
@@ -1091,6 +1164,23 @@ def make_transit_target(t, y, yerr, t0_guess, period_guess,
             stays uniform in the moon's period. FOR
             GRADIENT-FREE SAMPLERS ONLY (ensemble, SMC, nested sampling):
             the target is marked ``supports_grad=False``.
+        coords: "native" (default: r, b, a) or "fathom": the transit's
+            depth, chord and duration, ``log_depth``, ``zeta`` and
+            ``log_t14``, in place of r, b and a (``elome.fathom``), for a
+            circular primary transit of an unspotted star without a moon.
+            The prior stays exact: the target adds log |det d(r, b, ln
+            rho*) / d(log_depth, zeta, log_t14)| and imposes the boxes on r,
+            b and ln rho* at the mapped values, so it is uniform in r, b and
+            ln rho* (the native target is uniform in a instead). Bound ln
+            rho* with ``bounds={"log_rho": (lo, hi)}`` (rho* in kg m^-3);
+            the default is the a box at ``period_guess``. The coordinates
+            have no box of their own, and r's must stay below 1. Built for
+            ensemble samplers; with HMC, sample the native parameters.
+        priors: anvil ``Prior`` objects by parameter, in model units, on
+            each parameter's box: e.g. ``{"a": anvil.LogUniform()}``. In
+            fathom coordinates ``r``, ``b`` and ``log_rho`` take one, e.g.
+            ``{"log_rho": anvil.Gaussian(7.25, 0.3)}``, evaluated at the
+            mapped values; the fathom coordinates themselves take none.
     """
     engine, ChunkedGaussianLogLike = import_engine()
     t = np.asarray(t, dtype=np.float64)
@@ -1123,7 +1213,9 @@ def make_transit_target(t, y, yerr, t0_guess, period_guess,
     names = transit_param_names(limb_dark, eccentric, n_spots,
                                 transittype=transittype, timing=timing,
                                 moon=moon, moon_eccentric=moon_eccentric,
-                                moon_period_coords=moon_period_coords)
+                                moon_period_coords=moon_period_coords,
+                                coords=coords)
+    fathom = coords == "fathom"
     eclipse = transittype != "primary"
     vernier = moon_period_coords == "vernier"
     if vernier and "moon_advance" in (bounds or {}):
@@ -1151,7 +1243,43 @@ def make_transit_target(t, y, yerr, t0_guess, period_guess,
     if not (hybrid or eclipse or moon) and exp_time:
         raise ValueError("exp_time needs a hybrid law or an eclipse here; the "
                          "quadratic transit targets are instantaneous")
-    lims = _param_bounds(names, bounds)
+    bounds = dict(bounds or {})
+    log_rho_box = None
+    if fathom:
+        own = [k for k in _FATHOM if k in bounds]
+        if own:
+            raise ValueError(f"{own}: fathom coordinates have no box of their "
+                             "own; bound r, b and log_rho (or a) instead")
+        if "log_rho" in bounds and "a" in bounds:
+            raise ValueError("bound the orbit's size by log_rho or by a, not "
+                             "both")
+        log_rho_box = bounds.pop("log_rho", None)
+    elif "log_rho" in bounds:
+        raise ValueError("bounds['log_rho'] is for coords='fathom'; the "
+                         "native model samples a")
+    # fathom coordinates take their physical boxes from r, b and a's
+    box_names = names[:2] + ["r", "b", "a"] + names[5:] if fathom else names
+    lims = _param_bounds(box_names, bounds)
+    if fathom:
+        from .fathom import log_rho_from_a
+        if not 0.0 < lims["r"][1] < 1.0:
+            raise ValueError("coords='fathom' needs r < 1: give r a box "
+                             f"below 1; got {lims['r']}")
+        if log_rho_box is None:
+            log_rho_box = tuple(float(log_rho_from_a(x, period_ref))
+                                for x in lims["a"])
+        log_rho_box = (float(log_rho_box[0]), float(log_rho_box[1]))
+        if not log_rho_box[1] > log_rho_box[0]:
+            raise ValueError(f"log_rho's box must be (lo, hi), lo < hi; got "
+                             f"{log_rho_box}")
+    priors = dict(priors or {})
+    known = set(names) - set(_FATHOM) | ({"r", "b", "log_rho"} if fathom else set())
+    unknown = [k for k in priors if k not in known]
+    if unknown:
+        raise ValueError(f"priors on {unknown}: expected some of "
+                         f"{sorted(known)}"
+                         + ("; in fathom coordinates the orbit's size takes "
+                            "its prior as log_rho" if fathom else ""))
     vern = None
     if vernier:
         n_lo, n_hi = lims["moon_orbits"]
@@ -1185,11 +1313,16 @@ def make_transit_target(t, y, yerr, t0_guess, period_guess,
     report = {names[0]: t_ref + t0_ref, "p_off": period_ref, "df0": 1.0}
     if moon and not vernier:
         report["moon_p_off"] = float(moon_period_guess)
-    transform = engine.Transform([
-        engine.ParamSpec(n, lo=lims[n][0], hi=lims[n][1],
-                            **({"report_offset": report[n]}
-                               if n in report else {}))
-        for n in names])
+
+    def _spec(n):
+        kw = {"report_offset": report[n]} if n in report else {}
+        if n in priors:
+            kw["prior"] = priors[n]
+        if fathom and n in _FATHOM:
+            return engine.ParamSpec(n, **kw)          # unbounded
+        return engine.ParamSpec(n, lo=lims[n][0], hi=lims[n][1], **kw)
+
+    transform = engine.Transform([_spec(n) for n in names])
 
     if moon:
         model_fn = make_moon_transit_flux(
@@ -1228,6 +1361,11 @@ def make_transit_target(t, y, yerr, t0_guess, period_guess,
         ip, ia, io = (names.index(k) for k in ("p_off", "moon_advance", "moon_orbits"))
         loglike = PenalizedLogLike(
             loglike, lambda v: vern.log_weight(v[:, ip], v[:, ia], v[:, io]))
+    if fathom:
+        boxes = {"r": lims["r"], "b": lims["b"], "log_rho": log_rho_box}
+        loglike = FathomLogLike(
+            loglike, names, period_ref, limb_dark, boxes,
+            {k: p.bind(*boxes[k], k) for k, p in priors.items() if k in boxes})
     target = engine.TransformedLogDensity(
         loglike, transform, model_log_prob_hi=loglike.hi,
         supports_grad=not vernier)
@@ -1240,7 +1378,8 @@ def make_transit_target(t, y, yerr, t0_guess, period_guess,
         compile_step=not (n_spots or moon), transittype=transittype,
         timing=timing,
         moon_period_ref=float(moon_period_guess) if moon else None,
-        moon_period_coords=moon_period_coords, moon_vernier=vern)
+        moon_period_coords=moon_period_coords, moon_vernier=vern,
+        coords=coords, log_rho_box=log_rho_box)
 
 
 def _param_bounds(names, bounds) -> dict:
@@ -1483,6 +1622,75 @@ class PenalizedLogLike:
         # __getstate__, __setstate__ on a bare object first. Delegating
         # those blindly recurses on `base` itself and raises
         # RecursionError where AttributeError is required.
+        if name.startswith("__") or "base" not in self.__dict__:
+            raise AttributeError(name)
+        return getattr(self.__dict__["base"], name)
+
+
+class FathomLogLike:
+    """A likelihood over the native vector (r, b, a), sampled in fathom
+    coordinates (``elome.fathom``).
+
+    Maps (log_depth, zeta, log_t14) to (r, b, a) and returns the base
+    likelihood there plus log |det d(r, b, ln rho*) / d(log_depth, zeta,
+    log_t14)|, plus any priors on r, b and ln rho*; -inf outside their
+    boxes or where a point has no geometry. With the boxes alone the prior
+    is uniform in r, b and ln rho*.
+    """
+
+    def __init__(self, base, names, period_ref, limb_dark, boxes, priors=None):
+        self.base = base
+        self.names = list(names)
+        self.period_ref = float(period_ref)
+        self.limb_dark = limb_dark
+        self.ip = self.names.index("p_off")
+        self.i0 = self.names.index("log_depth")
+        iq = [i for i, n in enumerate(self.names) if n[:1] == "q" and n[1:].isdigit()]
+        self.iq = (iq[0], iq[-1] + 1)
+        self.boxes = {k: (float(lo), float(hi)) for k, (lo, hi) in boxes.items()}
+        self.priors = dict(priors or {})
+        # finite stand-ins where a point is rejected: the base never sees a
+        # point without a geometry
+        r_lo, r_hi = self.boxes["r"]
+        self._safe = (0.5 * (r_lo + r_hi), 0.0, 10.0)
+
+    def physical(self, v: mx.array):
+        """(r, b, a, ln rho*, log_jac, ok) at model-space ``v``."""
+        from .fathom import fathom_to_physical
+        i0 = self.i0
+        period = self.period_ref + v[:, self.ip]
+        q = v[:, self.iq[0]:self.iq[1]]
+        r, b, a, lr, lj = fathom_to_physical(v[:, i0], v[:, i0 + 1], v[:, i0 + 2],
+                                             period, q, limb_dark=self.limb_dark)
+        ok = mx.isfinite(lj)
+        for k, x in (("r", r), ("b", b), ("log_rho", lr)):
+            lo, hi = self.boxes[k]
+            ok = ok & (x >= lo) & (x <= hi)
+        return r, b, a, lr, lj, ok
+
+    def _eval(self, v, base):
+        i0 = self.i0
+        r, b, a, lr, lj, ok = self.physical(v)
+        rs, bs, as_ = self._safe
+        cols = [mx.where(ok, r, rs), mx.where(ok, b, bs), mx.where(ok, a, as_)]
+        vn = mx.concatenate([v[:, :i0], mx.stack(cols, axis=1), v[:, i0 + 3:]],
+                            axis=1)
+        out = base(vn) + mx.where(ok, lj, 0.0)
+        for k, x in (("r", r), ("b", b), ("log_rho", lr)):
+            if k in self.priors:
+                out = out + mx.where(ok, self.priors[k].log_pdf(x), 0.0)
+        return mx.where(ok, out, -mx.inf)
+
+    def __call__(self, v: mx.array) -> mx.array:
+        return self._eval(v, self.base)
+
+    def hi(self, v: mx.array) -> mx.array:
+        # fp64 lives on the CPU (MLX has no fp64 on Metal)
+        with mx.stream(mx.cpu):
+            return self._eval(v.astype(mx.float64), self.base.hi)
+
+    def __getattr__(self, name):
+        # as PenalizedLogLike: never delegate before __init__ has run
         if name.startswith("__") or "base" not in self.__dict__:
             raise AttributeError(name)
         return getattr(self.__dict__["base"], name)

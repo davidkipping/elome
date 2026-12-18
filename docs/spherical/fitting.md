@@ -80,7 +80,7 @@ never have to rediscover it:
 - fitting $y - 1$, so the model carries numbers of the size of the
   transit depth;
 - the parameter boxes (`elome.anvil.DEFAULT_BOUNDS`, overridable with
-  `bounds=`);
+  `bounds=`) and any priors on them (anvil `Prior` objects, `priors=`);
 - reporting values back on the input time system;
 - with `eccentric=True`, the joint-constraint barrier described below.
 
@@ -157,7 +157,7 @@ tt = make_transit_target(t, y, yerr, t0_guess=..., period_guess=...,
   one rule, `integration`: the contact rule (the default, `n_gl`) splits
   the eclipse at its own contacts; `"supersample"` takes `n_sub` nodes.
 
-A spherical planet on an unspotted star.
+Eclipses are for a spherical planet on an unspotted star.
 
 ### The eccentric model needs a barrier
 
@@ -173,6 +173,161 @@ a smooth quadratic barrier for you. A hard `-inf` wall would make HMC
 diverge. With your own likelihood, add `ecc_constraint_penalty` or wrap
 the likelihood in `PenalizedLogLike`. **Omitting the barrier is the
 easiest way to get a wrong eccentric fit.**
+
+## Fathom coordinates for ensemble samplers
+
+```{note}
+Built for **ensemble samplers** (anvil's ensemble sampler, its flow mode,
+emcee). With HMC, sample the native parameters: the map is only once
+differentiable where the chord touches the limb from inside ($b = 1 - r$),
+and the box on $r$ becomes a curved wall in these coordinates, both of
+which trouble a gradient sampler near grazing.
+```
+
+In $(r, b, a)$ a transit's posterior is curved: the depth trades against
+$r$, $b$ and the limb darkening, and the duration against $b$ and $a$.
+`make_transit_target(..., coords="fathom")` samples instead what the light
+curve measures most directly, in the places of `r`, `b` and `a`:
+
+- **`log_depth`**, $\ln X$ with $X = A\,I(\mu)/\langle I\rangle$: the
+  planet's occulted area at mid-transit, $A$ ($= r^2$ unless the transit
+  grazes), times the limb darkening under the planet's centre over the
+  disc's mean. $X$ is close to the mid-transit depth.
+- **`zeta`**, which places the chord: $\beta = \exp(-e^{-\zeta})$ is
+  $b/(1 + r)$ for a transit that does not graze, and continues through a
+  grazing one to 1 at external tangency. $b \to 0$ is a light
+  tail at $\zeta \to -\infty$, not a wall.
+- **`log_t14`**, $\ln T_{14}$ (days), the first-to-fourth-contact
+  duration, which sets $a$.
+
+**The prior stays exact.** The target adds
+$\ln|\det \partial(r, b, \ln\rho_\star)/\partial(\ln X, \zeta, \ln T_{14})|$
+and imposes the boxes on $r$, $b$ and $\ln\rho_\star$ at the mapped values,
+so the prior is uniform in $r$, $b$ and $\ln\rho_\star$ ($\rho_\star$ in
+kg m$^{-3}$, from Kepler's third law). That differs from the native
+target, which is uniform in $a$; give the native target
+`priors={"a": anvil.LogUniform()}` for the same prior density. Other priors go in
+`priors=`, on $r$, $b$ or `log_rho`, evaluated at the mapped values:
+
+```python
+import numpy as np
+import anvil
+from anvil.kernels.ensemble import EnsembleKernel
+from elome.anvil import make_transit_target
+
+tt = make_transit_target(t, y, yerr, t0_guess, period_guess,
+                         limb_dark="hybrid2", coords="fathom",
+                         bounds={"log_rho": (5.0, 9.5)},        # ln rho*, kg m^-3
+                         priors={"log_rho": anvil.Gaussian(7.25, 0.3)})
+v0 = tt.model_params(t0=t0_guess, period=period_guess, r=0.1, b=0.3, a=9.0,
+                     q1=0.4, q2=0.3)                  # physical values, mapped
+u_start = tt.transform.from_model_np(v0)
+# ... jitter u_start into a (512, d) ball u0, as above, then:
+res = anvil.run(EnsembleKernel(tt.target), tt.target, u0,
+                n_warmup=1000, n_samples=3000, thin=3)
+phys = tt.physical(tt.transform.model_np(
+    np.asarray(res.get_chain(flat=True), dtype=np.float64)))
+print(phys["r"].mean(), phys["b"].mean(), phys["a"].mean(), phys["log_rho"].mean())
+```
+
+`tt.physical` returns every sampled parameter by name together with `t0`,
+`period`, `r`, `b`, `a` and `log_rho`, for either coordinates.
+
+What to know:
+
+- **Circular orbits only**, a primary transit of an unspotted star without
+  a moon, and $r < 1$. `make_transit_target` refuses anything else.
+- **Only transits.** A chord that misses the star, $b > 1 + r$, has no
+  fathom point, where the native box ($b$ up to 1.2) holds some. For a
+  detected transit no posterior mass lies there. $b = 0$ itself lies at
+  $\zeta = -\infty$: start a little away from it.
+- **The coordinates have no box of their own**: bound $r$, $b$ and
+  `log_rho` (or `a`, converted at `period_guess`). The target's prior is
+  then improper in anvil's eyes, so anvil's SMC and its evidence refuse
+  it (use the native target for an evidence), and a flow cannot be
+  trained from prior draws. Train it on draws from a short run instead:
+
+  ```python
+  pilot = anvil.run(EnsembleKernel(tt.target), tt.target, u0,
+                    n_warmup=500, n_samples=1000, thin=5)
+  flow = anvil.flow.train(tt.target, draws=np.asarray(pilot.get_chain(flat=True)))
+  print(flow.report)
+  ft = flow.wrap(tt.target)
+  res = anvil.run(EnsembleKernel(ft), ft, flow.start(512),
+                  n_warmup=200, n_samples=3000, thin=3)
+  ```
+- **Your own likelihood.** `elome.fathom_to_physical(log_depth, zeta,
+  log_t14, period, q, limb_dark)` returns $(r, b, a, \ln\rho_\star)$ and
+  the log-Jacobian, for MLX arrays (differentiable, either precision) or
+  numpy; `elome.physical_to_fathom` is the inverse. The log posterior is
+  your log-likelihood at $(r, b, a)$, plus your log-prior on
+  $(r, b, \ln\rho_\star)$, plus the log-Jacobian. For a prior uniform in
+  $a$ instead, add $\ln(a/3)$.
+
+### What to expect
+
+Measured on a TESS-like sector (27 days at 2-minute cadence, 500 ppm per
+point) of a planet with $r = 0.1$, $a = 10$ and $P = 3.5$ days under the
+hybrid2 law, with the same prior in every run. The ensemble sampler ran
+512 walkers with stretch and differential-evolution moves, from one ball
+of physical parameters about the truth, 1,000 warmup and 9,000 sampling
+iterations, two seeds. The flows were trained (`anvil.flow.train`'s
+defaults) on draws from a 5,500-iteration pilot run in the same
+coordinates, then sampled for 9,000 iterations; their fixed cost is the
+pilot and the training
+([`benchmarks/bench_fathom.py`](https://github.com/davidkipping/elome/blob/main/benchmarks/bench_fathom.py)).
+ESS is of the slowest physical parameter.
+
+$b = 0.5$:
+
+| sampled | ESS/s | fixed cost | time to 1,000 ESS | worst $\hat R$ |
+|---|---|---|---|---|
+| native | 469–590 | 1 s | 3 s | 1.056 |
+| fathom | 499–658 | 1–2 s | 3 s | 1.048 |
+| native + flow | 5,860–5,930 | 46–48 s | 46–48 s | 1.004 |
+| fathom + flow | 5,470–5,580 | 50–52 s | 50–52 s | 1.004 |
+
+$b = 0.9$, where the chord touches the limb from inside ($b = 1 - r$):
+
+| sampled | ESS/s | fixed cost | time to 1,000 ESS | worst $\hat R$ |
+|---|---|---|---|---|
+| native | 253–305 | 1–2 s | 5–6 s | 1.124 |
+| fathom | 284–330 | 1–2 s | 5 s | 1.089 |
+| native + flow | 2,460–5,650 | 47–48 s | 47–49 s | 1.008 |
+| fathom + flow | 1,920–5,470 | 50 s | 50 s | 1.010 |
+
+$b = 0.5$, fitted as a tidally locked ellipsoid ({doc}`../oblate/tidal`),
+with the fluid Love number $h_f$ sampled in $(0, 2)$ at a mass ratio of
+$10^{-3}$ (the data were made by a sphere; at $a = 10$ they leave $h_f$
+unconstrained):
+
+| sampled | ESS/s | fixed cost | time to 1,000 ESS | worst $\hat R$ |
+|---|---|---|---|---|
+| native | 36–37 | 17–18 s | 44–46 s | 1.056 |
+| fathom | 47–52 | 17 s | 36–38 s | 1.043 |
+| native + flow | 638–642 | 214–215 s | 215–216 s | 1.005 |
+| fathom + flow | 630–634 | 216–220 s | 217–221 s | 1.005 |
+
+- **Fathom coordinates mix the geometry 1.4 to 2.5 times faster**: the
+  effective samples of $r$, $b$ and $\ln\rho_\star$ per run rose 1.4,
+  1.6 and 2.2 times at $b = 0.5$, 1.9, 1.7 and 2.2 times at $b = 0.9$,
+  and 1.6, 1.8 and 2.5 times in the tidal fit. The limb darkening's `q1`,
+  which they leave as it is, then limits the run, so the slowest
+  parameter gains less: about 1.1 times in ESS per second for the sphere
+  (0.93 to 1.31 between seeds) and 1.3 to 1.4 times for the tidal fit, where
+  the map's cost is negligible. $\hat R$ was lower in every case.
+- **The map costs a fixed 0.1–0.2 ms per iteration** of 512 walkers:
+  13–18% of a spherical iteration on this light curve, under 1% of a
+  tidal one.
+- **A flow decorrelates the draws** almost completely, 10 to 20 times the
+  plain ensemble's rate, after a fixed cost of about 50 seconds here
+  (spherical) or 3.5 minutes (tidal). It pays beyond roughly 10,000 to
+  30,000 effective samples on these cases, or when the plain sampler
+  does not converge. On top of a flow, fathom coordinates add nothing: the flow
+  removes the curvature either way. At $b = 0.9$ one run of each pair
+  mixed less well, at 1,900–2,500 ESS/s against about 5,500; one of the
+  two had a poorly fitted flow (importance efficiency 0.25, against
+  0.91–0.97 for the others).
 
 ## anvil's emcee-style sampler
 
