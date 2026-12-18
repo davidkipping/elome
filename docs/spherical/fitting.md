@@ -92,7 +92,9 @@ use a hybrid law with `exp_time=` (next section).
 `tt.model_params(t0=..., period=..., r=..., ...)` converts physical values
 into the model's parameter vector. `tt.x64`, `tt.y_fit` and `tt.model_fn`
 are exposed so that a different likelihood, such as a Gaussian process
-over the same mean model, can wrap them. `examples/fit_mission_data.py`
+over the same mean model, can wrap them. `tt.model_fn` takes the sampled
+vector, in either coordinates (below); such a likelihood adds
+`tt.coords_log_density(v)`, which is 0 in native coordinates. `examples/fit_mission_data.py`
 in the repository runs the whole thing end to end, and the first
 tutorial does it step by step.
 
@@ -262,7 +264,15 @@ What to know:
   numpy; `elome.physical_to_fathom` is the inverse. The log posterior is
   your log-likelihood at $(r, b, a)$, plus your log-prior on
   $(r, b, \ln\rho_\star)$, plus the log-Jacobian. For a prior uniform in
-  $a$ instead, add $\ln(a/3)$.
+  $a$ instead, add $\ln(a/3)$. The log-Jacobian is $-\infty$ where a
+  point has no geometry, $r \geq 1$ included. To wrap the target's own
+  model instead (a Gaussian process, say), `tt.model_fn(v, x)` takes the
+  fathom vector and `tt.coords_log_density(v)` returns the log-Jacobian
+  plus the priors on $r$, $b$ and $\ln\rho_\star$, $-\infty$ outside their
+  boxes: add it to your log-likelihood.
+- **Priors on $r$, $b$ and `log_rho`** are applied inside the likelihood,
+  so `tt.transform.priors` and anvil's run record do not list them; they
+  are kept in `tt.fathom_priors`.
 
 ### What to expect
 

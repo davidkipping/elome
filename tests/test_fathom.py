@@ -143,6 +143,28 @@ def test_no_geometry_is_minus_inf():
     assert fathom_to_physical(0.0, 8.0, math.log(0.1), PER, q)[4] == -np.inf
 
 
+def test_depth_beyond_r_1_is_minus_inf():
+    # a central chord with depth 2: the solution has r > 1, which is no
+    # occulted area; both maps reject it
+    q = np.array([0.4, 0.3])
+    args = (math.log(2.0), -1.0, math.log(0.1), 3.5)
+    assert fathom_to_physical(*args, q)[4] == -np.inf
+    with mx.stream(mx.cpu):
+        lj = fathom_to_physical(mx.array(args[0], dtype=mx.float64), *args[1:],
+                                q)[4]
+        assert float(lj) == -np.inf
+    # just below r = 1 stays finite
+    ld, z, lt = physical_to_fathom(0.95, 0.2, 3.5, q, a=10.0)
+    assert np.isfinite(fathom_to_physical(ld, z, lt, 3.5, q)[4])
+
+
+def test_mlx_overflow_is_minus_inf_not_nan():
+    # zeta = -100 overflows exp(-zeta) in float32: a rejection, never NaN
+    q = np.array([0.4, 0.3])
+    lj = fathom_to_physical(mx.array(-4.6), -100.0, -2.3, 3.5, q)[4]
+    assert float(lj) == -np.inf
+
+
 @pytest.mark.parametrize("kw,match", [
     (dict(r=0.1, b=0.0, a=10.0), "0 < b"),
     (dict(r=0.1, b=1.1, a=10.0), "0 < b"),
@@ -241,6 +263,46 @@ def test_target_physical_boxes_and_priors():
     bound = prior.bind(*box, "log_rho")
     assert out[0] - base[0] == pytest.approx(
         float(np.asarray(bound.log_pdf_np(np.array([math.log(1410.0)])))[0]), abs=1e-9)
+
+
+def test_target_model_and_density_take_sampled_vectors():
+    import anvil
+    t, y, yerr, q = _data("hybrid2")
+    nt = make_transit_target(t, y, yerr, T0, PER, limb_dark="hybrid2")
+    prior = anvil.Gaussian(0.4, 0.2)
+    ft = make_transit_target(t, y, yerr, T0, PER, limb_dark="hybrid2",
+                             coords="fathom", priors={"b": prior})
+    geo = [dict(t0=T0, period=PER, r=0.1, b=b, a=12.0, q1=q[0], q2=q[1])
+           for b in (0.2, 0.5, 0.95)]
+    vn = np.array([nt.model_params(**k) for k in geo])
+    vf = np.array([ft.model_params(**k) for k in geo])
+    with mx.stream(mx.cpu):
+        x = mx.array(ft.x64, dtype=mx.float64)
+        mn = np.array(nt.model_fn(mx.array(vn, dtype=mx.float64), x))
+        mf = np.array(ft.model_fn(mx.array(vf, dtype=mx.float64), x))
+        np.testing.assert_allclose(mf, mn, rtol=0, atol=1e-12)
+        # the whole target is the native likelihood plus coords_log_density
+        cd = np.array(ft.coords_log_density(mx.array(vf, dtype=mx.float64)))
+        hn = np.array(nt.loglike.hi(mx.array(vn, dtype=mx.float64)))
+        hf = np.array(ft.loglike.hi(mx.array(vf, dtype=mx.float64)))
+        np.testing.assert_allclose(hf, hn + cd, rtol=0, atol=1e-8)
+        assert np.all(np.array(nt.coords_log_density(
+            mx.array(vn, dtype=mx.float64))) == 0.0)
+        # outside the r box: -inf, and the model stays finite
+        bad = vf.copy()
+        bad[:, 2] = np.log(0.5)
+        assert np.all(np.array(ft.coords_log_density(
+            mx.array(bad, dtype=mx.float64))) == -np.inf)
+        assert np.all(np.isfinite(np.array(ft.model_fn(
+            mx.array(bad, dtype=mx.float64), x))))
+    # the priors applied in the likelihood are recorded on the target
+    assert set(ft.fathom_priors) == {"b"} and nt.fathom_priors is None
+    assert ft.fathom_priors["b"] is ft.loglike.priors["b"]
+
+
+def test_fathom_loglike_is_exported():
+    import elome.anvil as ea
+    assert "FathomLogLike" in ea.__all__
 
 
 def test_native_target_takes_priors():

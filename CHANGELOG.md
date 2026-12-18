@@ -3,6 +3,26 @@
 All notable changes to Elómë. Versioning: semantic-ish (MAJOR.MINOR.PATCH);
 every release is tagged `vX.Y.Z` in git.
 
+## [0.28.1] — 2026-12-18
+
+### Fixed
+- **`fathom_to_physical` rejects r >= 1.** A depth too large for any
+  r < 1 returned r > 1 with a finite log-Jacobian; it is now -inf, as
+  documented. On MLX an overflow at extreme `zeta` returned NaN for the
+  log-Jacobian; it is now -inf too.
+- **`tt.model_fn` takes the sampled vector in fathom coordinates.** It
+  took the native (r, b, a) vector, so a likelihood wrapping it (a
+  Gaussian process, say) silently mis-read fathom draws.
+
+### Added
+- **`tt.coords_log_density(v)`**: what the sampled coordinates add to a
+  likelihood of `tt.model_fn` -- the log-Jacobian plus the priors on r, b
+  and ln rho* in fathom coordinates (-inf outside their boxes), 0 in
+  native coordinates.
+- **`tt.fathom_priors`**: the priors on r, b and `log_rho` applied inside
+  a fathom target's likelihood, which `tt.transform.priors` does not list.
+- `FathomLogLike` is in `elome.anvil.__all__`.
+
 ## [0.28.0] — 2026-12-17
 
 ### Added

@@ -967,7 +967,7 @@ Args:
 ### `anvil.TransitTarget`
 
 ```python
-TransitTarget(target: object, transform: object, loglike: object, model_fn: object, x64: np.ndarray, y_fit: np.ndarray, yerr: np.ndarray, t_ref: float, t0_ref: float, period_ref: float, param_names: list, eccentric: bool, limb_dark: str = 'quadratic', n_spots: int = 0, spot_epoch: float | None = None, compile_step: bool = True, transittype: str = 'primary', timing: str = 'transit', moon_period_ref: float | None = None, moon_period_coords: str = 'offset', moon_vernier: object = None, coords: str = 'native', log_rho_box: tuple | None = None) -> None
+TransitTarget(target: object, transform: object, loglike: object, model_fn: object, x64: np.ndarray, y_fit: np.ndarray, yerr: np.ndarray, t_ref: float, t0_ref: float, period_ref: float, param_names: list, eccentric: bool, limb_dark: str = 'quadratic', n_spots: int = 0, spot_epoch: float | None = None, compile_step: bool = True, transittype: str = 'primary', timing: str = 'transit', moon_period_ref: float | None = None, moon_period_coords: str = 'offset', moon_vernier: object = None, coords: str = 'native', log_rho_box: tuple | None = None, fathom_priors: dict | None = None) -> None
 ```
 
 ```text
@@ -1182,6 +1182,24 @@ a / R* from ln rho* [kg m^-3] and the period in days.
 
 ```python
 FATHOM_NAMES = ('log_depth', 'zeta', 'log_t14')
+```
+
+### `anvil.TransitTarget.coords_log_density`
+
+```python
+coords_log_density(v) -> mx.array
+```
+
+```text
+What the sampled coordinates add to a log-likelihood of the
+model, at model-space ``v`` (n_chains, d), an ``mx.array``.
+
+In fathom coordinates: log |det d(r, b, ln rho*) / d(log_depth,
+zeta, log_t14)| plus the priors on r, b and ln rho*, and -inf
+outside their boxes or where a point has no geometry. In native
+coordinates: 0 (``transform`` holds every box and prior). A
+likelihood of your own over ``model_fn`` (a Gaussian process, say)
+adds this to stay correct in either coordinates.
 ```
 
 ## Limb darkening

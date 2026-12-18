@@ -167,6 +167,9 @@ def target(case, coords):
         loglike = FathomLogLike(loglike, names, tt.period_ref, "hybrid2",
                                 tt.loglike.boxes)
     tgt = anvil.TransformedLogDensity(loglike, transform, model_log_prob_hi=loglike.hi)
+    if coords == "fathom":                            # takes sampled vectors
+        model = fn
+        fn = lambda v, x: model(loglike.native(v), x)  # noqa: E731
     return dataclasses.replace(tt, target=tgt, transform=transform, loglike=loglike,
                                model_fn=fn, param_names=names)
 

@@ -50,7 +50,7 @@ __all__ = ["make_quad_transit_flux", "make_target", "QuadTransitTarget",
            "make_transit_target", "TransitTarget", "DEFAULT_BOUNDS",
            "make_hybrid_transit_flux", "transit_param_names",
            "make_eclipse_flux", "make_moon_transit_flux",
-           "VernierMoonPeriod", "vernier_moon_period"]
+           "VernierMoonPeriod", "vernier_moon_period", "FathomLogLike"]
 
 PARAM_NAMES = ["t0_off", "p_off", "r", "b", "a", "q1", "q2", "df0"]
 
@@ -910,7 +910,8 @@ class TransitTarget:
     target: object                # anvil.TransformedLogDensity
     transform: object             # anvil.Transform
     loglike: object               # ChunkedGaussianLogLike (maybe penalized)
-    model_fn: object              # the batched (v, x) -> flux deviation
+    model_fn: object              # the batched (v, x) -> flux deviation, v
+                                  # in the sampled coordinates
     x64: np.ndarray               # (2, n) epoch-centered times; (3, n)
                                   # with spots, a moon or
                                   # timing="occultation"
@@ -945,6 +946,25 @@ class TransitTarget:
     coords: str = "native"
     #: with fathom coordinates, the box of ln rho* [kg m^-3]
     log_rho_box: tuple | None = None
+    #: with fathom coordinates, the priors on r, b and log_rho (bound to
+    #: their boxes). The likelihood applies them, so ``transform.priors``
+    #: does not list them; None in native coordinates
+    fathom_priors: dict | None = None
+
+    def coords_log_density(self, v) -> mx.array:
+        """What the sampled coordinates add to a log-likelihood of the
+        model, at model-space ``v`` (n_chains, d), an ``mx.array``.
+
+        In fathom coordinates: log |det d(r, b, ln rho*) / d(log_depth,
+        zeta, log_t14)| plus the priors on r, b and ln rho*, and -inf
+        outside their boxes or where a point has no geometry. In native
+        coordinates: 0 (``transform`` holds every box and prior). A
+        likelihood of your own over ``model_fn`` (a Gaussian process, say)
+        adds this to stay correct in either coordinates.
+        """
+        if self.coords != "fathom":
+            return mx.zeros(v.shape[:1], dtype=v.dtype)
+        return self.loglike.coords_log_density(v)
 
     def _q_names(self) -> list:
         return [n for n in self.param_names
@@ -1361,11 +1381,15 @@ def make_transit_target(t, y, yerr, t0_guess, period_guess,
         ip, ia, io = (names.index(k) for k in ("p_off", "moon_advance", "moon_orbits"))
         loglike = PenalizedLogLike(
             loglike, lambda v: vern.log_weight(v[:, ip], v[:, ia], v[:, io]))
+    fathom_priors = None
     if fathom:
         boxes = {"r": lims["r"], "b": lims["b"], "log_rho": log_rho_box}
-        loglike = FathomLogLike(
-            loglike, names, period_ref, limb_dark, boxes,
-            {k: p.bind(*boxes[k], k) for k, p in priors.items() if k in boxes})
+        fathom_priors = {k: p.bind(*boxes[k], k)
+                         for k, p in priors.items() if k in boxes}
+        loglike = FathomLogLike(loglike, names, period_ref, limb_dark, boxes,
+                                fathom_priors)
+        # the exposed model takes the sampled vector, like everything else
+        model_fn = _FathomModel(model_fn, loglike)
     target = engine.TransformedLogDensity(
         loglike, transform, model_log_prob_hi=loglike.hi,
         supports_grad=not vernier)
@@ -1379,7 +1403,7 @@ def make_transit_target(t, y, yerr, t0_guess, period_guess,
         timing=timing,
         moon_period_ref=float(moon_period_guess) if moon else None,
         moon_period_coords=moon_period_coords, moon_vernier=vern,
-        coords=coords, log_rho_box=log_rho_box)
+        coords=coords, log_rho_box=log_rho_box, fathom_priors=fathom_priors)
 
 
 def _param_bounds(names, bounds) -> dict:
@@ -1668,18 +1692,33 @@ class FathomLogLike:
             ok = ok & (x >= lo) & (x <= hi)
         return r, b, a, lr, lj, ok
 
-    def _eval(self, v, base):
+    def _parts(self, v):
+        """(native vector, log_jac + priors (0 where rejected), ok)."""
         i0 = self.i0
         r, b, a, lr, lj, ok = self.physical(v)
         rs, bs, as_ = self._safe
         cols = [mx.where(ok, r, rs), mx.where(ok, b, bs), mx.where(ok, a, as_)]
-        vn = mx.concatenate([v[:, :i0], mx.stack(cols, axis=1), v[:, i0 + 3:]],
-                            axis=1)
-        out = base(vn) + mx.where(ok, lj, 0.0)
+        vn = mx.concatenate([v[:, :i0], mx.stack(cols, axis=1), v[:, i0 + 3:]], axis=1)
+        term = mx.where(ok, lj, 0.0)
         for k, x in (("r", r), ("b", b), ("log_rho", lr)):
             if k in self.priors:
-                out = out + mx.where(ok, self.priors[k].log_pdf(x), 0.0)
-        return mx.where(ok, out, -mx.inf)
+                term = term + mx.where(ok, self.priors[k].log_pdf(x), 0.0)
+        return vn, term, ok
+
+    def native(self, v: mx.array) -> mx.array:
+        """Model-space ``v`` -> the native vector (r, b, a in place of
+        log_depth, zeta, log_t14); rejected points get finite stand-ins."""
+        return self._parts(v)[0]
+
+    def coords_log_density(self, v: mx.array) -> mx.array:
+        """log_jac plus the priors on r, b and ln rho*; -inf where a point
+        is rejected."""
+        _, term, ok = self._parts(v)
+        return mx.where(ok, term, -mx.inf)
+
+    def _eval(self, v, base):
+        vn, term, ok = self._parts(v)
+        return mx.where(ok, base(vn) + term, -mx.inf)
 
     def __call__(self, v: mx.array) -> mx.array:
         return self._eval(v, self.base)
@@ -1691,6 +1730,22 @@ class FathomLogLike:
 
     def __getattr__(self, name):
         # as PenalizedLogLike: never delegate before __init__ has run
+        if name.startswith("__") or "base" not in self.__dict__:
+            raise AttributeError(name)
+        return getattr(self.__dict__["base"], name)
+
+
+class _FathomModel:
+    """A native ``model_fn(v, x)`` taking fathom-coordinate vectors."""
+
+    def __init__(self, base, fathom):
+        self.base = base
+        self.fathom = fathom
+
+    def __call__(self, v, x):
+        return self.base(self.fathom.native(v), x)
+
+    def __getattr__(self, name):
         if name.startswith("__") or "base" not in self.__dict__:
             raise AttributeError(name)
         return getattr(self.__dict__["base"], name)

@@ -48,7 +48,8 @@ SECTIONS = [
      "See {doc}`../spherical/fitting`.",
      ["elome.fathom_to_physical", "elome.physical_to_fathom",
       "elome.fathom.log_rho_from_a", "elome.fathom.a_from_log_rho",
-      "elome.fathom.FATHOM_NAMES"]),
+      "elome.fathom.FATHOM_NAMES",
+      "elome.anvil.TransitTarget.coords_log_density"]),
     ("Limb darkening",
      "Laws, priors and the hybrid-law basis. See "
      "{doc}`../spherical/limb-darkening` and {doc}`hybrid-laws`.",

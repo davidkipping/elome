@@ -236,6 +236,7 @@ def _to_physical(xp, log_depth, zeta, log_t14, period, limb):
     ok = (den > 0.0) & (thc > 0.0) & (thc < 0.5 * _PI)
     den = xp.where(den > 0.0, den, 1.0)
     r = y / den
+    ok = ok & (r < 1.0)
     # b^2 = (1 + r)^2 - 4 r g, without the cancellation: r = s (1 + delta)
     delta = 1.0 / (sF * den) - 1.0
     b2 = 4.0 * r * Gs * beta2 - delta * (1.0 - s * r)
@@ -308,7 +309,7 @@ def fathom_to_physical(log_depth, zeta, log_t14, period, q,
         limb = _LimbFactor(mx, limb_dark, q)
         r, b, a, lr, lj, ok = _to_physical(mx, log_depth, zeta, log_t14,
                                            period, limb)
-        return r, b, a, lr, mx.where(ok, lj, -mx.inf)
+        return r, b, a, lr, mx.where(ok & mx.isfinite(lj), lj, -mx.inf)
     args = [np.asarray(x, np.float64) for x in (log_depth, zeta, log_t14, period)]
     q = np.asarray(q, np.float64)
     _check_law(limb_dark, q)
